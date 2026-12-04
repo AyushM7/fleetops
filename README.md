@@ -1,121 +1,56 @@
 # FleetOps
 
-FleetOps is a warehouse robot fleet management simulator. Robots receive transport jobs, navigate shared routes, charge their batteries, and deal with breakdowns while an operator follows the warehouse from a browser.
+FleetOps lets you run a virtual warehouse from your browser. Watch robots pick up and deliver packages, make room for each other in shared aisles, and head to a charger when their batteries run low. If a robot breaks down, a maintenance robot can try to repair it. Some faults need outside help.
 
-Go assigns routine work and enforces safety. An optional AI recovery worker can investigate exceptional incidents and recommend an action. Go owns validation and execution, and the recovery proposal needs independent operator approval. The public deployment runs deterministic Go operations with paid OpenAI inference disabled.
+[Try the demo](#live-demo) · [Run it on your computer](#getting-started)
 
 ## Live demo
 
-Open [fleetops-ai.freeddns.org](https://fleetops-ai.freeddns.org) and press **Play** in Warehouse. The floor has ten transport robots and one maintenance robot, marked **M**. Watch jobs get assigned and delivered, inspect robot movement and charging, and follow faults and repair attempts in the Maintenance and Operations AI views.
+[Open the public demo](https://fleetops-ai.freeddns.org) and press **Play** in **Warehouse**. Ten robots move packages, and the robot marked **M** handles maintenance. Open **Operations AI** and look for **Maintenance & incidents** to follow breakdowns and repair attempts.
 
-Each visitor gets a separate simulation and database schema. A session lasts up to 20 minutes, and the server supports eight concurrent visitors. This release adds a FleetOps busy page with a retry link for when all eight slots are in use.
+The public demo runs on built-in rules. You get your own 20-minute session, and the site can host up to eight visitors at once. If all spots are taken, the site gives you a link to try again.
 
-![Warehouse dashboard with numbered transport robots and the M maintenance robot](docs/warehouse-demo.jpg)
+![FleetOps warehouse map showing delivery robots, charging stations, and a maintenance robot](docs/warehouse-demo.jpg)
 
-## How FleetOps works
+## How it works
 
-1. A job arrives with a pickup and delivery cell. Go evaluates eligible transport robots and assigns the work.
-2. The simulator uses A* to find a route through the warehouse grid. Robots reserve upcoming cells so they can share aisles without occupying the same space.
-3. Go manages battery use and sends eligible robots to available chargers. If a robot breaks down, the simulator can send the maintenance robot to a reachable service cell and verify the repair before resuming work. Some faults still need outside help.
-4. With the recovery worker enabled, Go can send an incident snapshot for investigation. The worker can recommend a bounded intervention or abstain when the evidence is insufficient. A recommendation is a request for review.
-5. An operator approves or rejects a recovery proposal. Go rechecks authorization and live conditions before applying an approved action. PostgreSQL holds proposal and audit records, and the browser receives fleet updates over Server-Sent Events (SSE).
+1. **A package needs to move.** FleetOps picks a delivery robot with enough battery and plans a route to pick up and drop off the package.
+2. **A robot breaks down.** FleetOps can send the maintenance robot if it can safely reach the repair spot. You can follow the attempt in the dashboard.
+3. **A problem may need a decision.** With the optional AI assistant enabled, it can look at what happened and suggest a next step. For example, it can recommend giving an uncollected package to another robot.
+4. **A person decides.** You can approve or reject the suggested fix. If you approve a handoff, FleetOps checks again that the other robot can still do the job. You can then watch whether the package is picked up and delivered.
 
-### Current architecture — Go-led operations
+The simulator handles everyday jobs and charging. The optional AI assistant helps investigate problems, and a person controls whether its suggestions are carried out.
 
-```mermaid
-%%{init: {"flowchart": {"nodeSpacing": 16, "rankSpacing": 26}}}%%
-flowchart TD
-    UI["React Dashboard<br/>Warehouse · Fleet · Jobs<br/>Maintenance · Operations AI"]
-    GO["Go Scheduler<br/>Assign jobs and select robots<br/>Manage charging"]
-    SIM["Go Simulator<br/>A* routing and reservations<br/>Movement, battery and maintenance"]
-    AI["AI Recovery Manager<br/>Optional incident investigation<br/>Bounded recommendations"]
-    GATE["Go Validation + Operator Approval<br/>Safety and authorization<br/>Recheck at execution"]
+## What the tests showed
 
-    UI --> GO --> SIM
-    SIM -.->|Eligible incident| AI
-    AI -->|Proposal| GATE
-    GATE -->|Approved action| SIM
-```
+- **A job recovered in the simulator.** In one test, a replacement robot delivered a package three simulation steps after taking over. In the matching run without a handoff, the package was still waiting after 200 steps.
+- **11 of 12 AI suggestions passed review.** Each scenario ran once with a hint about which action to consider. The test scored the suggestions without carrying them out.
+- **All 16 deliberately invalid answers were rejected.** These included answers that falsely claimed a person had approved a fix or a package had been delivered.
+- **A test with prepared responses checked the path to approval.** All 56 recorded requests for warehouse information succeeded. Six of seven submitted suggestions were ready for approval. One used information that had since changed and was rejected.
 
-Job J25 arrives. Go selects an eligible robot, assigns the job, and plans its route. If a robot develops a problem, the optional recovery worker can investigate and propose an intervention. Go validates the proposal and checks it again before an approved action executes.
+These are small tests in a virtual warehouse. [AI and simulator test results](docs/phase5-evaluation-report.md) · [Saved AI responses](docs/evidence/p5-04-live-full.json) · [Tests with prepared responses](docs/evidence/agent07/offline-comparison.md)
 
-### Planned architecture — not yet implemented
+## Getting started
 
-```mermaid
-%%{init: {"flowchart": {"nodeSpacing": 16, "rankSpacing": 26}}}%%
-flowchart TD
-    UI["React Dashboard<br/>Warehouse · Fleet<br/>Jobs · AI decisions"]
-    AI["AI Operations Manager<br/>Evaluate jobs and priorities<br/>Plan assignments and recovery"]
-    GO["Go Safety Validator<br/>Check routes, collisions,<br/>battery and authorization<br/>Reject unsafe decisions"]
-    ROUTINE["Routine<br/>Execute if authorized"]
-    REVIEW["Exceptional<br/>Operator approves"]
-    EXEC["Go Simulator + Execution<br/>Apply actions, update state<br/>and record outcomes"]
+For a guided local demo, use PowerShell 7, Node.js 24.21.0, Go 1.27.1, and Docker with a Linux engine that can run PostgreSQL 18.6. The guide walks you through reviewing a suggested handoff in your browser. [Start the guided demo](docs/phase4-demo.md#start) · [Shut it down](docs/phase4-demo.md#verify-and-shut-down)
 
-    UI --> AI --> GO
-    GO --> ROUTINE --> EXEC
-    GO --> REVIEW --> EXEC
-```
-
-In this design, J25 arrives and the AI Operations Manager proposes assigning it to R6. Go checks eligibility and safety before execution. An exceptional intervention still waits for an operator. The next step is to move routine assignment and prioritization into this proposal flow while keeping validation results, decisions, and outcomes auditable.
-
-### Technical infrastructure
-
-```mermaid
-%%{init: {"flowchart": {"nodeSpacing": 12, "rankSpacing": 26}}}%%
-flowchart TD
-    B["Browser<br/>React dashboard"]
-    C["AWS Lightsail · Docker Compose<br/>Caddy HTTPS proxy"]
-    G["Go app container<br/>GraphQL · sessions · SSE<br/>Scheduler + simulator"]
-    D["Private storage<br/>PostgreSQL container<br/>Evidence files"]
-    M["Optional AI · off in public<br/>Go ↔ TypeScript / Mastra<br/>Go → OpenAI API"]
-    B <-->|HTTPS| C <--> G
-    G --> D
-    G -.-> M
-```
-
-Caddy and the Go app run in separate containers. When enabled, the Mastra worker exchanges incident snapshots and recommendations with Go over standard input and output. Go sends OpenAI requests on the worker's behalf.
-
-## Stack and engineering decisions
-
-| Technology | Responsibility |
-| --- | --- |
-| Go | Owns scheduling, simulation state, collision and battery rules, and command execution. Deterministic rules can be checked against the live simulator state at execution time. |
-| React and TypeScript | Render the warehouse map and operator views. TypeScript also defines the worker's observation and decision contracts. |
-| GraphQL and SSE | GraphQL provides role-scoped reads and proposal decisions. SSE streams warehouse state and activity updates to the dashboard. |
-| PostgreSQL | Stores proposals, audit records, and optional provider accounting. Per-visitor schemas isolate workflow data. The simulator itself runs in memory. |
-| Mastra and OpenAI | Mastra investigates a detached incident snapshot. In the optional V3 path, Go applies request and spending limits before forwarding provider calls. The worker cannot approve or execute a proposal. |
-| Docker and Docker Compose | Package the React build and Go server, with the worker in the optional Operations image. Compose runs the app, database, and proxy with private database networking and persistent storage. |
-| Caddy and AWS Lightsail | Caddy terminates HTTPS on the Lightsail host. The app and database ports stay private. |
-| GitHub Actions | Runs test, integration, and secret-scanning checks. The main branch image workflow publishes to GHCR. |
-
-## Limits and further reading
-
-FleetOps simulates a warehouse grid. It cannot control physical robots. Visitor capacity and session time are bounded. A completed session's workflow evidence is archived before its schema is removed. In-memory fleet state cannot be resumed from the audit archive.
-
-Recovery recommendations are limited to supported actions and must be grounded in observed fleet state. Paid inference is off in production, and Go still owns routine dispatch. The AI-led dispatch diagram describes planned work.
-
-- [Architecture and design decisions](docs/architecture.md) · [Safety rules](docs/safety-rules.md)
-- [Visitor isolation and limits](docs/pub-02.md) · [Lightsail deployment runbook](docs/pub-03.md)
-- [Recovery decision contract](docs/recovery-decision-v3.md) · [Operations Manager configuration](docs/operations-manager.md)
-- [Evaluation guide](evals/README.md) · [Recorded evaluation results and methodology](docs/phase5-evaluation-report.md)
-
-## Run locally
-
-Use Node.js 24.21.0, Go 1.27.1, and PostgreSQL 18.6. Create a dedicated local database and role that can create schemas, then supply its connection URL through the private `FLEETOPS_DATABASE_URL` environment variable. From the repository root in PowerShell 7:
+To run the larger warehouse on its own, use Go 1.27.1 and start from the repository root.
 
 ```powershell
-npm ci --prefix web
-npm --prefix web run build
-
-$env:PORT = '8080'
-$env:FLEETOPS_MODE = 'local'
-$env:FLEETOPS_PUBLIC_ORIGIN = 'http://127.0.0.1:8080'
-$env:FLEETOPS_ASSETS_DIR = (Resolve-Path web/dist).Path
-$env:FLEETOPS_EVIDENCE_DIR = (New-Item -ItemType Directory (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))).FullName
-$env:FLEETOPS_START_WAREHOUSE_V2 = '1'
-$env:FLEETOPS_OPERATIONS_ENABLED = '0'
 Set-Location backend
-go run ./cmd/server
+go run ./cmd/simrun -layout warehouse-v2 -seed 42 -ticks 200
 ```
 
-Open [127.0.0.1:8080](http://127.0.0.1:8080) and stop the server with Ctrl+C so it can archive sessions. See the [visitor configuration](docs/pub-02.md#configuration-and-deployment-preparation) for environment details. The [scripted proposal demo](docs/phase4-demo.md) and [evaluation workflows](evals/README.md) are separate from the normal application.
+The command prints the warehouse state after 200 steps as JSON, a text format you can save or inspect.
+
+## For developers
+
+| Project area | What it does |
+| --- | --- |
+| [Simulator and server](backend/) | Go runs the warehouse, validates recovery proposals, and exposes fleet data through GraphQL. PostgreSQL stores proposals, decisions, and results. |
+| [AI assistant](agent/) | TypeScript and Mastra investigate incidents and prepare suggestions. The optional OpenAI connection is disabled on the public demo. |
+| [Browser dashboard](web/) | React displays the warehouse, jobs, charging, maintenance, and recovery suggestions. The server streams live updates to the dashboard. |
+| [Evaluation guide](evals/README.md) | Run tests with prepared responses or replay saved model responses. |
+| [Hosting configuration](deploy/) | Docker and Caddy configuration for running the visitor site. |
+
+An archived session keeps its decision records. Starting a new session creates a fresh warehouse. Planned work explores using AI to help prioritize and assign routine jobs. [Safety rules](docs/safety-rules.md) · [Visitor setup and limits](docs/pub-02.md#configuration-and-deployment-preparation) · [Deployment guide](docs/pub-03.md) · [Optional AI setup](docs/operations-manager.md)
