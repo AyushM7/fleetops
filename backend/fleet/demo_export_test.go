@@ -76,11 +76,6 @@ func demoService(simulator *sim.Sim, width, height int, pool *db.Pool, clock fun
 	if err != nil {
 		return nil, err
 	}
-	s.layout = LayoutView{Width: width, Height: height}
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
-			s.layout.Cells = append(s.layout.Cells, CellView{X: x, Y: y, Kind: string(simulator.CellAt(sim.Point{X: x, Y: y}))})
-		}
-	}
+	s.layout = layoutFromSimulator(simulator, width, height)
 	return s, nil
 }

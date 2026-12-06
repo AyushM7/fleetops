@@ -82,11 +82,11 @@ type LayoutView struct {
 	Cells         []CellView
 }
 
-func layoutFromConfig(cfg sim.Config) LayoutView {
-	layout := LayoutView{Width: cfg.Width, Height: cfg.Height, Cells: make([]CellView, 0, cfg.Width*cfg.Height)}
-	for y := 0; y < cfg.Height; y++ {
-		for x := 0; x < cfg.Width; x++ {
-			layout.Cells = append(layout.Cells, CellView{x, y, string(cfg.CellTypeAt(sim.Point{X: x, Y: y}))})
+func layoutFromSimulator(simulator *sim.Sim, width, height int) LayoutView {
+	layout := LayoutView{Width: width, Height: height, Cells: make([]CellView, 0, width*height)}
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			layout.Cells = append(layout.Cells, CellView{x, y, string(simulator.CellAt(sim.Point{X: x, Y: y}))})
 		}
 	}
 	return layout

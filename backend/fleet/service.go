@@ -82,7 +82,7 @@ func New(cfg sim.Config, seed int64, pool *db.Pool, clock proposal.Clock, author
 	if err != nil {
 		return nil, err
 	}
-	service.layout = layoutFromConfig(cfg)
+	service.layout = layoutFromSimulator(simulator, cfg.Width, cfg.Height)
 	return service, nil
 }
 
