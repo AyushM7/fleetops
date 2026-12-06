@@ -26,11 +26,15 @@ func TestWarehouseV2Starts(t *testing.T) {
 	for i, robot := range state.Robots {
 		p := Point{robot.X, robot.Y}
 		maintenance := i == 10
+		wantID := fmt.Sprintf("R%d", i+1)
+		wantRole := RoleTransport
 		wantType := CellParking
 		if maintenance {
+			wantID = "M1"
+			wantRole = RoleMaintenance
 			wantType = CellMaintenanceBay
 		}
-		if robot.ID != fmt.Sprintf("R%d", i+1) || robot.Maintenance != maintenance || p != starts[i] || s.CellAt(p) != wantType || robot.Status != RobotIdle || robot.Battery != 100 {
+		if robot.ID != wantID || robot.Role != wantRole || robot.Maintenance != maintenance || p != starts[i] || s.CellAt(p) != wantType || robot.Activity != ActivityParked || robot.Status != RobotIdle || robot.Battery != 100 {
 			t.Fatalf("robot %d has unexpected startup state: %+v", i+1, robot)
 		}
 		if slices.Contains(jobCells, p) {
@@ -48,6 +52,13 @@ func TestWarehouseV2Starts(t *testing.T) {
 			}
 		}
 	}
+	slices.Reverse(s.state.Robots)
+	s.Tick()
+	for i, robot := range s.Snapshot().Robots {
+		if robot.ID != state.Robots[i].ID {
+			t.Fatalf("robot order after tick: index %d holds %s, want %s", i, robot.ID, state.Robots[i].ID)
+		}
+	}
 	*cfg.MaintenanceBay = Point{0, 0}
 	if s.CellAt(Point{9, 0}) != CellMaintenanceBay || *WarehouseV2Config().MaintenanceBay != (Point{9, 0}) {
 		t.Fatal("simulator and warehouse constructor must own independent maintenance bay configuration")
@@ -61,6 +72,7 @@ func TestValidateWarehouseV2(t *testing.T) {
 		want   string
 	}{
 		{"missing transport", func(c *Config) { c.RobotStarts = c.RobotStarts[:9] }, "V2 requires 10 transport starts and 4 stations"},
+		{"extra transport", func(c *Config) { c.RobotStarts = append(c.RobotStarts, Point{0, 0}) }, "V2 requires 10 transport starts and 4 stations"},
 		{"missing charger", func(c *Config) { c.Stations = c.Stations[:3] }, "V2 requires 10 transport starts and 4 stations"},
 		{"duplicate parking", func(c *Config) { c.RobotStarts[0] = c.RobotStarts[1] }, "robot starts positions must be unique"},
 		{"duplicate chargers", func(c *Config) { c.Stations[0] = c.Stations[1] }, "stations positions must be unique"},
@@ -74,6 +86,8 @@ func TestValidateWarehouseV2(t *testing.T) {
 		{"isolated parking", func(c *Config) { c.Walls = append(c.Walls, Point{0, 11}) }, "must have exactly one corridor entrance"},
 		{"isolated maintenance bay", func(c *Config) { c.Walls = append(c.Walls, Point{9, 1}) }, "must have exactly one corridor entrance"},
 		{"isolated charger", func(c *Config) { c.Walls = append(c.Walls, Point{0, 0}, Point{2, 0}, Point{1, 1}) }, "V12 station"},
+		{"release does not exceed charge threshold", func(c *Config) { c.ChargeRelease = c.ChargeBelow }, "ChargeBelow < ChargeRelease"},
+		{"negative parking grace", func(c *Config) { c.ParkingGraceTicks = -1 }, "ParkingGraceTicks must be nonnegative"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := WarehouseV2Config()
@@ -88,9 +102,14 @@ func TestWarehouseV2KeepsMaintenanceOutOfTransport(t *testing.T) {
 	cfg.InitialJobs = 0
 	s := newTestSim(t, cfg, 42)
 	s.state.Jobs = []JobState{{ID: "J1", From: Point{9, 1}, To: Point{9, 2}, Status: JobPending}}
+	for _, option := range s.OperationsAssignments(s.state.Jobs) {
+		if option.RobotID == "M1" {
+			t.Fatalf("maintenance robot offered for transport: %+v", option)
+		}
+	}
 	s.Tick()
-	if assigned := s.state.Jobs[0].AssignedRobot; assigned == "" || assigned == "R11" || s.state.Robots[10].JobID != "" {
-		t.Fatalf("transport job assigned to %q with R11 job %q", assigned, s.state.Robots[10].JobID)
+	if assigned := s.state.Jobs[0].AssignedRobot; !IsV2TransportID(assigned) || s.state.Robots[10].JobID != "" {
+		t.Fatalf("transport job assigned to %q with M1 job %q", assigned, s.state.Robots[10].JobID)
 	}
 
 	for _, tc := range []struct {

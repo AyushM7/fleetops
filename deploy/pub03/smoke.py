@@ -33,7 +33,7 @@ class Visitor:
         cookie = cookies[0]
         self.capabilities.append(cookie.value)
         assert cookie.name.startswith("__Host-") and cookie.secure and cookie.path == "/"
-        assert "HttpOnly" in cookie._rest and cookie._rest.get("SameSite") == "Strict"
+        assert "HttpOnly" in cookie._rest and cookie._rest.get("SameSite") == "Lax"
         assert not cookie.domain_specified
         assert cookie.value.encode() not in body
 
@@ -83,6 +83,13 @@ class HTTPSDeploymentTests(unittest.TestCase):
         first = self.a.status()
         self.assertNotEqual(first["generation"], baseline["generation"])
         self.assertNotEqual(first["evidence"]["runtimeId"], baseline["evidence"]["runtimeId"])
+        for status in (first, baseline):
+            self.assertEqual(status["scenarioId"], "warehouse-v2")
+            self.assertEqual(len(status["warehouse"]["robots"]), 11)
+            self.assertEqual(len(status["warehouse"]["stations"]), 4)
+            self.assertEqual(status["operationsMode"], "deterministic")
+        self.assertEqual(self.a.request("/demo/scenario/blocked-reassignment", {}, first["generation"])[0], 200)
+        first = self.a.status()
         foreign = {"query": "mutation($id:ID!){approveProposal(id:$id){execution error}}", "variables": {"id": first["evidence"]["proposalId"]}}
         _, raw, _ = self.b.request("/graphql", foreign, baseline["generation"])
         self.assertNotIn(b'"execution":"succeeded"', raw)

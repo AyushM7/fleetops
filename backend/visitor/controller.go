@@ -12,18 +12,32 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/AyushM7/fleetops/backend/fleet"
 	"github.com/AyushM7/fleetops/backend/graphql/model"
+	"github.com/AyushM7/fleetops/backend/operations"
+	"github.com/AyushM7/fleetops/backend/proposal"
+	"github.com/AyushM7/fleetops/backend/sim"
 )
 
+const warehouseScenario = "warehouse-v2"
+
 type demoRun struct {
-	scenarioID string
-	generation string
-	handler    http.Handler
-	capture    func(context.Context) error
-	advance    func(context.Context) error
-	inspect    func(context.Context) (*model.FleetState, bool, error)
-	step       func(context.Context) error
-	evidence   *demoExplanation
+	scenarioID         string
+	generation         string
+	runtimeID          string
+	handler            http.Handler
+	capture            func(context.Context) error
+	advance            func(context.Context) error
+	inspect            func(context.Context) (*model.FleetState, bool, error)
+	step               func(context.Context) error
+	warehouse          func() sim.State
+	recoveryHistory    func(context.Context, string) (warehouseRecoveryReport, error)
+	recovery           func(context.Context, string, string, proposal.Decision) (fleet.Result, error)
+	events             warehouseEvents
+	evidence           *demoExplanation
+	operations         *runtimeOperations
+	operationsMode     string
+	operationsActivity []operations.Activity
 }
 
 // Read-only local-demo provenance. This never authorizes a command.
@@ -48,33 +62,39 @@ const (
 )
 
 type demoStatus struct {
-	ScenarioID string            `json:"scenarioId,omitempty"`
-	Generation string            `json:"generation"`
-	Ready      bool              `json:"ready"`
-	State      string            `json:"state,omitempty"`
-	Speed      string            `json:"speed,omitempty"`
-	Snapshot   *model.FleetState `json:"snapshot,omitempty"`
-	Evidence   *demoExplanation  `json:"evidence,omitempty"`
+	ScenarioID         string                `json:"scenarioId,omitempty"`
+	Generation         string                `json:"generation"`
+	Ready              bool                  `json:"ready"`
+	State              string                `json:"state,omitempty"`
+	Speed              string                `json:"speed,omitempty"`
+	Snapshot           *model.FleetState     `json:"snapshot,omitempty"`
+	Evidence           *demoExplanation      `json:"evidence,omitempty"`
+	OperationsActivity []operations.Activity `json:"operationsActivity,omitempty"`
+	OperationsMode     string                `json:"operationsMode,omitempty"`
+	Warehouse          *sim.State            `json:"warehouse,omitempty"`
 }
 
 // All browser forwarding, progress ticks, capture and replacement share this
 // gate. No caller retains a handler/service reference outside the gate.
 type demoController struct {
-	mu            sync.Mutex
-	busy          atomic.Bool
-	stepping      atomic.Bool
-	run           *demoRun
-	ready         bool
-	closed        bool
-	factory       func(context.Context) (*demoRun, error)
-	selectFactory func(context.Context, string) (*demoRun, error)
-	record        func(string, string) error
-	interactive   bool
-	running       bool
-	speed         string
-	nextTick      time.Time
-	lastStep      time.Time
-	ticks         int
+	mu             sync.Mutex
+	busy           atomic.Bool
+	stepping       atomic.Bool
+	run            *demoRun
+	ready          bool
+	closed         bool
+	factory        func(context.Context) (*demoRun, error)
+	selectFactory  func(context.Context, string) (*demoRun, error)
+	record         func(string, string) error
+	interactive    bool
+	running        bool
+	stopped        bool
+	speed          string
+	nextTick       time.Time
+	lastStep       time.Time
+	ticks          int
+	operations     *operationsCycle
+	nextOperations time.Time
 }
 
 func (c *demoController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -99,6 +119,50 @@ func (c *demoController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !c.ready || c.closed {
 		http.Error(w, "scenario unavailable; evidence capture or restart failed", http.StatusServiceUnavailable)
+		return
+	}
+	recoveryRead := r.URL.Path == "/demo/recovery" || r.URL.Path == "/demo/recovery/report"
+	if c.run.warehouse != nil {
+		if recoveryRead && c.run.recoveryHistory != nil {
+			report, err := c.run.recoveryHistory(r.Context(), r.Header.Get("Authorization"))
+			if errors.Is(err, fleet.ErrUnauthorized) {
+				http.Error(w, "operator authorization required", http.StatusForbidden)
+				return
+			}
+			if err != nil {
+				http.Error(w, "recovery history unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/demo/recovery/report" {
+				_ = json.NewEncoder(w).Encode(report)
+			} else {
+				_ = json.NewEncoder(w).Encode(report.Proposals)
+			}
+			return
+		}
+		id, decision, ok := warehouseRecoveryCommand(r.URL.Path)
+		if !ok || c.run.recovery == nil {
+			http.NotFound(w, r)
+			return
+		}
+		result, err := c.run.recovery(r.Context(), r.Header.Get("Authorization"), id, decision)
+		switch {
+		case errors.Is(err, fleet.ErrUnauthorized):
+			http.Error(w, "operator authorization required", http.StatusForbidden)
+		case errors.Is(err, errWarehouseRecoveryUnavailable):
+			http.NotFound(w, r)
+		case err != nil:
+			http.Error(w, "recovery decision declined; inspect the durable receipt", http.StatusConflict)
+		default:
+			c.publishWarehouse("state")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(result)
+		}
+		return
+	}
+	if _, _, ok := warehouseRecoveryCommand(r.URL.Path); ok || recoveryRead {
+		http.NotFound(w, r)
 		return
 	}
 	c.run.handler.ServeHTTP(w, r)
@@ -133,8 +197,10 @@ func (c *demoController) restart(w http.ResponseWriter, r *http.Request) {
 	}
 	// HTTP disconnects cannot cancel capture after ownership has been revoked.
 	// A failed replacement leaves the old runtime inaccessible, including poison.
+	c.cancelOperations()
 	c.ready = false
 	c.running = false
+	c.run.events.signal()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if !selecting {
@@ -151,7 +217,7 @@ func (c *demoController) restart(w http.ResponseWriter, r *http.Request) {
 
 func allowedScenario(id string) bool {
 	switch id {
-	case "blocked-reassignment", "routine-charging", "healthy-operations", "blocked-no-candidate":
+	case "blocked-reassignment", "routine-charging", "healthy-operations", "blocked-no-candidate", warehouseScenario:
 		return true
 	}
 	return false
@@ -189,7 +255,9 @@ func (c *demoController) replaceScenario(ctx context.Context, id string) error {
 	}
 	c.run, c.ready = next, true
 	c.ticks = 0
+	c.stopped = false
 	c.running, c.speed, c.nextTick, c.lastStep = false, "1", time.Time{}, time.Time{}
+	c.publishWarehouse("snapshot")
 	return nil
 }
 
@@ -211,11 +279,21 @@ func (c *demoController) advance(ctx context.Context) error {
 
 func (c *demoController) close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	cycle := c.operations
+	c.cancelOperations()
 	c.closed, c.ready, c.running = true, false, false
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return c.run.capture(ctx)
+	err := c.run.capture(ctx)
+	c.mu.Unlock()
+	if cycle != nil {
+		select {
+		case <-cycle.done:
+		case <-ctx.Done():
+			err = errors.Join(err, errors.New("operations cancellation did not finish before cleanup"))
+		}
+	}
+	return err
 }
 
 // Exclusive files plus Sync prevent replacing earlier evidence or acknowledging

@@ -1,6 +1,8 @@
 package visitor
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -70,6 +72,11 @@ func (v visitorAPI) status(t *testing.T) demoStatus {
 
 func visitorIntegration(t *testing.T) (*visitorGateway, visitorFactory, visitorAPI, visitorAPI) {
 	t.Helper()
+	return visitorIntegrationWithStartup(t, false)
+}
+
+func visitorIntegrationWithStartup(t *testing.T, startInWarehouseV2 bool) (*visitorGateway, visitorFactory, visitorAPI, visitorAPI) {
+	t.Helper()
 	if os.Getenv("FLEETOPS_TEST_DATABASE_URL") == "" {
 		if os.Getenv("FLEETOPS_REQUIRE_DB") == "1" {
 			t.Fatal("required PostgreSQL unavailable")
@@ -79,7 +86,7 @@ func visitorIntegration(t *testing.T) (*visitorGateway, visitorFactory, visitorA
 	cfg := db.DefaultConfig(os.Getenv("FLEETOPS_TEST_DATABASE_URL"))
 	server := httptest.NewUnstartedServer(nil)
 	config := Config{Mode: "local", Origin: "http://" + server.Listener.Addr().String(), Database: cfg,
-		AssetsDir: integrationAssets(t), EvidenceDir: visitorTestEvidenceDir(t)}
+		AssetsDir: integrationAssets(t), EvidenceDir: visitorTestEvidenceDir(t), StartInWarehouseV2: startInWarehouseV2}
 	app, err := New(context.Background(), config)
 	if err != nil {
 		t.Fatal(err)
@@ -106,6 +113,24 @@ func visitorIntegration(t *testing.T) (*visitorGateway, visitorFactory, visitorA
 		return v
 	}
 	return g, f, newClient(), newClient()
+}
+
+func TestLocalVisitorStartsInWarehouseV2Integration(t *testing.T) {
+	_, _, a, b := visitorIntegrationWithStartup(t, true)
+	read := func(client visitorAPI) demoStatus {
+		var target demoStatus
+		if err := json.Unmarshal(client.must(t, "/demo/status", "", "", "{}"), &target); err != nil {
+			t.Fatal(err)
+		}
+		if !target.Ready || target.ScenarioID != warehouseScenario || target.Evidence == nil || target.Evidence.RuntimeID == "" || target.Warehouse == nil || len(target.Warehouse.Robots) != 11 {
+			t.Fatal("new visitor did not start in Warehouse V2")
+		}
+		return target
+	}
+	status, independent := read(a), read(b)
+	if status.Generation == independent.Generation || status.Evidence.RuntimeID == independent.Evidence.RuntimeID {
+		t.Fatal("new Warehouse V2 sessions shared a runtime")
+	}
 }
 
 func visitorDecision(kind, id string) string {
@@ -220,7 +245,7 @@ func TestPUB02TwoVisitorIntegration(t *testing.T) {
 	}
 	g.manager.mu.Unlock()
 	sessionA.mu.Lock()
-	sessionA.deadline = time.Now().Add(-time.Second)
+	sessionA.deadline.Store(new(time.Now().Add(-time.Second)))
 	sessionA.mu.Unlock()
 	if code, _, _ := a.request("/demo/status", "", "", "{}"); code != 401 {
 		t.Fatal("expired session accepted", code)
@@ -243,6 +268,89 @@ func TestPUB02TwoVisitorIntegration(t *testing.T) {
 		t.Fatal("expiry affected B")
 	}
 	t.Log("PASS: distinct runtimes/observations, refresh, private proposals/provenance/audits, independent approval/step/scenario/restart, expiry and schema cleanup; scripted Go presets, no agent runtime or model inference")
+}
+
+func TestWarehouseSSEAndSchemaCleanupIntegration(t *testing.T) {
+	g, factory, a, b := visitorIntegration(t)
+	initialA, initialB := a.status(t), b.status(t)
+	schemaA := visitorSchema(t, a, initialA.Generation)
+	var selected demoStatus
+	if err := json.Unmarshal(a.must(t, "/demo/scenario/"+warehouseScenario, initialA.Generation, "", "{}"), &selected); err != nil || selected.Generation == "" {
+		t.Fatalf("warehouse selection failed: %+v, %v", selected, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.origin+"/demo/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var session *visitorSession
+	for _, cookie := range a.client.Jar.Cookies(req.URL) {
+		if cookie.Name == g.cookieName {
+			session = g.manager.lookup(cookie.Value)
+		}
+	}
+	if session == nil {
+		t.Fatal("warehouse visitor session missing")
+	}
+	res, err := a.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("warehouse stream returned %d", res.StatusCode)
+	}
+	reader := bufio.NewScanner(res.Body)
+	initial := readWarehouseFrame(t, reader, "snapshot", selected.Generation, 1)
+	if len(initial.Snapshot.Robots) != 11 || len(initial.Snapshot.Stations) != 4 || initial.RuntimeID == initialB.Evidence.RuntimeID {
+		t.Fatalf("invalid isolated warehouse snapshot: %+v", initial)
+	}
+	// Test-only journal evidence must survive the same expiry that closes SSE.
+	quoted := pgx.Identifier{schemaA}.Sanitize()
+	if _, err := factory.admin.Exec(ctx, `INSERT INTO `+quoted+`.fleet_automatic_audit
+		(runtime_id,subject,received_at,command,status) VALUES($1,'fixture-host',now(),'{}','pending')`, initial.RuntimeID); err != nil {
+		t.Fatal(err)
+	}
+	a.must(t, "/demo/play", selected.Generation, "", "{}")
+	readWarehouseFrame(t, reader, "state", selected.Generation, 2)
+	if tick := readWarehouseFrame(t, reader, "tick", selected.Generation, 3); tick.Tick != 1 {
+		t.Fatalf("expected the first server tick, got %d", tick.Tick)
+	}
+
+	session.mu.Lock()
+	session.deadline.Store(new(time.Now().Add(-time.Second)))
+	session.mu.Unlock()
+	for reader.Scan() {
+	}
+	if err := reader.Err(); err != nil {
+		t.Fatalf("expired warehouse stream did not close: %v", err)
+	}
+	for {
+		var exists bool
+		if err := factory.admin.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname=$1)`, schemaA).Scan(&exists); err != nil {
+			t.Fatal(err)
+		}
+		if !exists {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if after := b.status(t); !reflect.DeepEqual(after, initialB) {
+		t.Fatal("warehouse session expiry affected another visitor")
+	}
+	files, err := filepath.Glob(filepath.Join(factory.evidenceDir, schemaA, "database-final-*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("automatic command archive was not produced: %v %v", files, err)
+	}
+	raw, err := os.ReadFile(files[0])
+	var archive visitorArchive
+	if err != nil || json.Unmarshal(raw, &archive) != nil || len(archive.AutomaticAudit) != 1 ||
+		!bytes.Contains(archive.AutomaticAudit[0], []byte(initial.RuntimeID)) ||
+		!bytes.Contains(archive.AutomaticAudit[0], []byte(`"pending"`)) {
+		t.Fatalf("automatic command audit was not preserved during expiry: %v", err)
+	}
 }
 
 func TestPUB02ConcurrentRestartsIntegration(t *testing.T) {

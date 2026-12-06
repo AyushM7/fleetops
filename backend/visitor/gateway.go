@@ -2,6 +2,7 @@ package visitor
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"io"
 	"mime"
@@ -14,6 +15,12 @@ import (
 	"sync"
 	"time"
 )
+
+//go:embed visitor-busy.html
+var visitorBusyPage []byte
+
+//go:embed visitor-busy.css
+var visitorBusyStyles []byte
 
 type bucket struct {
 	tokens float64
@@ -102,6 +109,7 @@ func newVisitorGateway(m *visitorManager, config Config) (*visitorGateway, error
 		g.assets["/"+filepath.ToSlash(relative)] = raw
 		return err
 	})
+	g.assets["/visitor-busy.css"] = visitorBusyStyles
 	return g, err
 }
 
@@ -112,7 +120,15 @@ func (g *visitorGateway) boundary(r *http.Request) bool {
 	if origin := r.Header.Get("Origin"); origin != "" && origin != g.origin {
 		return false
 	}
-	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "", "same-origin", "none":
+	case "cross-site", "same-site":
+		if r.Method != http.MethodGet || r.URL.RequestURI() != "/" ||
+			len(r.Header.Values("Sec-Fetch-Mode")) != 1 || r.Header.Get("Sec-Fetch-Mode") != "navigate" ||
+			len(r.Header.Values("Sec-Fetch-Dest")) != 1 || r.Header.Get("Sec-Fetch-Dest") != "document" {
+			return false
+		}
+	default:
 		return false
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -216,6 +232,10 @@ func (g *visitorGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "request rate exceeded", 429)
 		return
 	}
+	if r.URL.Path == "/demo/events" {
+		g.warehouseEvents(w, r)
+		return
+	}
 	if r.URL.Path == "/graphql" || strings.HasPrefix(r.URL.Path, "/demo/") {
 		g.operation(w, r)
 		return
@@ -252,17 +272,33 @@ func (g *visitorGateway) health(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/readyz" {
 		g.manager.mu.Lock()
-		ready := !g.manager.closed && !g.manager.blocked && g.manager.owned < visitorLimit
+		available := !g.manager.closed && !g.manager.blocked
+		full := g.manager.owned >= visitorLimit
 		g.manager.mu.Unlock()
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		defer cancel()
-		if !ready || g.manager.admit != nil && g.manager.admit(ctx) != nil {
+		if !available || !g.infrastructureReady(r.Context()) {
 			http.Error(w, "visitor readiness unavailable", 503)
+			return
+		}
+		if full {
+			w.Header().Set("Retry-After", "60")
+			http.Error(w, "visitor capacity exhausted", http.StatusServiceUnavailable)
 			return
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, `{"status":"ok"}`)
+}
+
+func (g *visitorGateway) infrastructureReady(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return g.manager.admit == nil || g.manager.admit(ctx) == nil
+}
+
+func (g *visitorGateway) allowCreation() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.creations.take(time.Now(), 8, 1.0/60)
 }
 
 func (g *visitorGateway) credential(r *http.Request) (string, int) {
@@ -299,31 +335,33 @@ func (g *visitorGateway) bootstrap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s != nil {
-		if !s.mu.TryLock() {
-			http.Error(w, "visitor busy", 429)
+		if !s.tryRequest(w) {
 			return
 		}
-		valid := !s.closed && time.Now().Before(s.deadline)
+		valid := !s.closed && time.Now().Before(s.expiresAt())
 		s.mu.Unlock()
 		if !valid {
 			http.Error(w, "visitor session expired", 401)
 			return
 		}
 	} else {
-		g.mu.Lock()
-		allowed := g.creations.take(time.Now(), 8, 1.0/60)
-		g.mu.Unlock()
-		if !allowed {
+		id, created, err := g.manager.createWithLimit(g.allowCreation)
+		switch {
+		case errors.Is(err, errVisitorCapacity) && g.infrastructureReady(r.Context()):
+			w.Header().Set("Retry-After", "60")
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write(visitorBusyPage)
+			return
+		case errors.Is(err, errVisitorCreationRate):
 			w.Header().Set("Retry-After", "60")
 			http.Error(w, "visitor creation rate exceeded", 429)
 			return
-		}
-		id, created, err := g.manager.create()
-		if err != nil {
+		case err != nil:
 			http.Error(w, "visitor session unavailable", 503)
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: g.cookieName, Value: id, Path: "/", HttpOnly: true, Secure: g.config.Mode == "production", SameSite: http.SameSiteStrictMode, Expires: created.deadline, MaxAge: int(visitorTTL.Seconds())})
+		http.SetCookie(w, &http.Cookie{Name: g.cookieName, Value: id, Path: "/", HttpOnly: true, Secure: g.config.Mode == "production", SameSite: http.SameSiteLaxMode, Expires: created.expiresAt(), MaxAge: int(visitorTTL.Seconds())})
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(g.index)
@@ -362,5 +400,6 @@ func (g *visitorGateway) operation(w http.ResponseWriter, r *http.Request) {
 }
 
 func visitorOperation(path string) bool {
-	return path == "/demo/status" || path == "/demo/restart" || isTimeControl(path) || strings.HasPrefix(path, "/demo/scenario/") && allowedScenario(strings.TrimPrefix(path, "/demo/scenario/"))
+	_, _, recovery := warehouseRecoveryCommand(path)
+	return recovery || path == "/demo/recovery" || path == "/demo/recovery/report" || path == "/demo/status" || path == "/demo/restart" || isTimeControl(path) || strings.HasPrefix(path, "/demo/scenario/") && allowedScenario(strings.TrimPrefix(path, "/demo/scenario/"))
 }

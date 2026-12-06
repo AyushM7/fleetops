@@ -5,34 +5,40 @@ import (
 	"slices"
 )
 
+const warehouseTransportCount = 10
+
 type Config struct {
-	Width                 int
-	Height                int
-	AisleColumns          []int
-	AisleYMin             int
-	AisleYMax             int
-	Walls                 []Point
-	Stations              []Point
-	RobotStarts           []Point
-	MaintenanceBay        *Point // Enables the V2 fleet, with transport robots starting in their parking cells.
-	InitialJobs           int
-	NewJobEvery           int
-	MaxJobs               int
-	MovingDrain           int
-	IdleDrainEvery        int
-	ChargeGain            int
-	MinAssignBattery      int
-	UnresponsiveDelay     int
-	LowBatteryInjectLevel int
-	AutoDispatch          bool
-	ReplanAfter           int
-	BlockedAfter          int
-	ReserveBattery        int
-	AutoCharge            bool
-	ChargeBelow           int
-	Recovery              bool
-	RecoverAfter          int
-	HoldTicks             int
+	Width                  int
+	Height                 int
+	AisleColumns           []int
+	AisleYMin              int
+	AisleYMax              int
+	Walls                  []Point
+	Stations               []Point
+	RobotStarts            []Point // V2 reserves these starts for transport robots.
+	MaintenanceBay         *Point  // Enables V2 and is the sole maintenance start.
+	ScheduledBreakdowns    []ScheduledBreakdown
+	MaintenanceRepairTicks int // Zero disables automatic maintenance.
+	InitialJobs            int
+	NewJobEvery            int
+	MaxJobs                int // Caps active jobs in V2 and total retained jobs in legacy scenarios.
+	MovingDrain            int
+	IdleDrainEvery         int
+	ChargeGain             int
+	MinAssignBattery       int
+	UnresponsiveDelay      int
+	LowBatteryInjectLevel  int
+	AutoDispatch           bool
+	ReplanAfter            int
+	BlockedAfter           int
+	ReserveBattery         int
+	AutoCharge             bool
+	ChargeBelow            int
+	ChargeRelease          int
+	ParkingGraceTicks      int
+	Recovery               bool
+	RecoverAfter           int
+	HoldTicks              int
 }
 
 func DefaultConfig() Config {
@@ -114,6 +120,7 @@ func (c Config) Clone() Config {
 	c.Walls = slices.Clone(c.Walls)
 	c.Stations = slices.Clone(c.Stations)
 	c.RobotStarts = slices.Clone(c.RobotStarts)
+	c.ScheduledBreakdowns = slices.Clone(c.ScheduledBreakdowns)
 	if c.MaintenanceBay != nil {
 		bay := *c.MaintenanceBay
 		c.MaintenanceBay = &bay
@@ -129,6 +136,12 @@ func (c Config) robotStarts() []Point {
 }
 
 func (c Config) Validate() error {
+	if c.MaintenanceRepairTicks < 0 || c.MaintenanceRepairTicks > 100 || c.MaintenanceBay == nil && c.MaintenanceRepairTicks != 0 {
+		return fmt.Errorf("%w: maintenance repair ticks must be in [0,100] and are V2-only", ErrInvalidConfig)
+	}
+	if err := c.validateBreakdowns(); err != nil {
+		return err
+	}
 	if c.Width < 4 || c.Width > 50 || c.Height < 4 || c.Height > 50 {
 		return fmt.Errorf("%w: width and height must each be in [4,50]", ErrInvalidConfig)
 	}
@@ -169,7 +182,7 @@ func (c Config) Validate() error {
 	if c.MaxJobs < 1 || c.MaxJobs > 200 || c.InitialJobs < 0 || c.InitialJobs > c.MaxJobs {
 		return fmt.Errorf("%w: MaxJobs must be in [1,200] and InitialJobs in [0,MaxJobs]", ErrInvalidConfig)
 	}
-	if len(c.JobCells()) < 2 {
+	if len(c.jobEndpoints()) < 2 {
 		return fmt.Errorf("%w: at least two eligible job cells are required", ErrInvalidConfig)
 	}
 	if err := c.validateConnectivity(); err != nil {
@@ -194,6 +207,14 @@ func (c Config) validateWarehouseSettings() error {
 	if c.AutoCharge && (c.ChargeBelow <= c.MinAssignBattery || c.ChargeBelow > 100) {
 		return fmt.Errorf("%w: V14 AutoCharge requires MinAssignBattery < ChargeBelow <= 100", ErrInvalidConfig)
 	}
+	if c.MaintenanceBay != nil {
+		if c.AutoCharge && (c.ChargeRelease <= c.ChargeBelow || c.ChargeRelease > 100) {
+			return fmt.Errorf("%w: V2 requires ChargeBelow < ChargeRelease <= 100", ErrInvalidConfig)
+		}
+		if c.ParkingGraceTicks < 0 {
+			return fmt.Errorf("%w: V2 ParkingGraceTicks must be nonnegative", ErrInvalidConfig)
+		}
+	}
 	if c.Recovery && (!c.AutoCharge || c.RecoverAfter <= c.BlockedAfter) {
 		return fmt.Errorf("%w: Recovery requires AutoCharge and RecoverAfter > BlockedAfter", ErrInvalidConfig)
 	}
@@ -215,7 +236,7 @@ func (c Config) validateLayout() error {
 		return fmt.Errorf("%w: station count must be in [1,4]", ErrInvalidConfig)
 	}
 	if c.MaintenanceBay != nil {
-		if len(c.RobotStarts) != 10 || len(c.Stations) != 4 {
+		if len(c.RobotStarts) != warehouseTransportCount || len(c.Stations) != 4 {
 			return fmt.Errorf("%w: V2 requires 10 transport starts and 4 stations", ErrInvalidConfig)
 		}
 	} else if len(c.RobotStarts) < 5 || len(c.RobotStarts) > 8 {

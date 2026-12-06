@@ -89,7 +89,7 @@ func TestPUB02ProductionTLSAndForwarding(t *testing.T) {
 			}
 			if w.Code == 200 {
 				cookies := w.Result().Cookies()
-				if len(cookies) != 1 || !cookies[0].Secure || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode || cookies[0].Domain != "" {
+				if len(cookies) != 1 || !cookies[0].Secure || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteLaxMode || cookies[0].Domain != "" {
 					t.Fatal("unsafe production cookie")
 				}
 				if w.Header().Get("Strict-Transport-Security") == "" {
@@ -97,6 +97,105 @@ func TestPUB02ProductionTLSAndForwarding(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPUB02ExternalDocumentNavigation(t *testing.T) {
+	g, _ := visitorUnitGateway(t)
+	g.config.Mode, g.origin, g.host = "production", "https://fleet.example", "fleet.example"
+	g.cookieName = "__Host-fleetops-fixture"
+	_, proxy, _ := net.ParseCIDR("127.0.0.1/32")
+	g.proxies = []*net.IPNet{proxy}
+
+	request := func(path, site, mode, dest string, cookie *http.Cookie) *http.Request {
+		r := rawRequest(g, path)
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("Sec-Fetch-Site", site)
+		r.Header.Set("Sec-Fetch-Mode", mode)
+		r.Header.Set("Sec-Fetch-Dest", dest)
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		return r
+	}
+	serve := func(r *http.Request) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, r)
+		return w
+	}
+	direct := serve(request("/", "none", "navigate", "document", nil))
+	if direct.Code != http.StatusOK || len(direct.Result().Cookies()) != 1 {
+		t.Fatal("direct navigation could not start a session", direct.Code)
+	}
+	github := request("/", "cross-site", "navigate", "document", nil)
+	github.Header.Set("Referer", "https://github.com/")
+	github.Header.Set("Sec-Fetch-User", "?1")
+	first := serve(github)
+	cookies := first.Result().Cookies()
+	if first.Code != http.StatusOK || len(cookies) != 1 {
+		t.Fatal("external link could not start a session", first.Code, first.Body.String())
+	}
+	cookie := cookies[0]
+	if cookie.SameSite != http.SameSiteLaxMode || !cookie.Secure || !cookie.HttpOnly ||
+		cookie.Path != "/" || cookie.Domain != "" || cookie.Name != g.cookieName {
+		t.Fatal("unsafe visitor cookie")
+	}
+	session := g.manager.lookup(cookie.Value)
+	if session == nil {
+		t.Fatal("created session missing")
+	}
+	deadline := session.expiresAt()
+	for _, tc := range []struct {
+		name, method, path, mode, dest string
+		provideOrigin                  bool
+	}{
+		{"graphql", "POST", "/graphql", "cors", "empty", false},
+		{"recovery", "POST", "/demo/recovery", "cors", "empty", false},
+		{"recovery report", "POST", "/demo/recovery/report", "cors", "empty", false},
+		{"form-POST", "POST", "/", "navigate", "document", false},
+		{"SSE", "GET", "/demo/events", "cors", "empty", false},
+		{"iframe", "GET", "/", "navigate", "iframe", false},
+		{"root fetch", "GET", "/", "cors", "empty", false},
+		{"script", "GET", "/assets/main.js", "no-cors", "script", false},
+		{"another document", "GET", "/readyz", "navigate", "document", false},
+		{"query", "GET", "/?via=github", "navigate", "document", false},
+		{"missing metadata", "GET", "/", "", "", false},
+		{"foreign origin", "GET", "/", "navigate", "document", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := request(tc.path, "cross-site", tc.mode, tc.dest, cookie)
+			r.Method = tc.method
+			if tc.provideOrigin {
+				r.Header.Set("Origin", "https://github.com")
+			}
+			if w := serve(r); w.Code != http.StatusForbidden || w.Body.String() != "request boundary denied\n" || w.Header().Get("Set-Cookie") != "" {
+				t.Fatal("external request escaped the document boundary", w.Code)
+			}
+		})
+	}
+	duplicate := request("/", "cross-site", "navigate", "document", cookie)
+	duplicate.Header.Add("Sec-Fetch-Dest", "iframe")
+	if w := serve(duplicate); w.Code != http.StatusForbidden {
+		t.Fatal("ambiguous destination accepted", w.Code)
+	}
+	for range visitorLimit - 2 {
+		if _, _, err := g.manager.create(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	budget := g.creations
+	busy := serve(request("/", "cross-site", "navigate", "document", nil))
+	if busy.Code != http.StatusServiceUnavailable || busy.Header().Get("Retry-After") != "60" ||
+		busy.Header().Get("Set-Cookie") != "" || !strings.Contains(busy.Body.String(), "All simulation slots are in use") ||
+		g.creations != budget {
+		t.Fatal("external link bypassed capacity or spent creation budget", busy.Code)
+	}
+	for _, site := range []string{"cross-site", "same-site", "none"} {
+		again := serve(request("/", site, "navigate", "document", cookie))
+		if again.Code != http.StatusOK || again.Header().Get("Set-Cookie") != "" ||
+			g.manager.lookup(cookie.Value) != session || !session.expiresAt().Equal(deadline) || g.creations != budget {
+			t.Fatal("navigation did not reuse the existing session", site, again.Code)
+		}
 	}
 }
 
@@ -215,6 +314,63 @@ func TestPUB02ReadinessRecoveryAndRetentionBackpressure(t *testing.T) {
 	check("/healthz", 200)
 }
 
+func TestVisitorCapacityPageAndReadiness(t *testing.T) {
+	g, _ := visitorUnitGateway(t)
+	cookie := openVisitor(t, g)
+	session := g.manager.lookup(cookie.Value)
+	for range visitorLimit - 1 {
+		if _, _, err := g.manager.create(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g.creations = bucket{tokens: 1, at: time.Now()}
+	initialBudget := g.creations
+
+	get := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, rawRequest(g, path))
+		return w
+	}
+	busy := get("/")
+	if busy.Code != http.StatusServiceUnavailable || busy.Header().Get("Retry-After") != "60" ||
+		busy.Header().Get("Set-Cookie") != "" || busy.Header().Get("Cache-Control") != "no-store" ||
+		!strings.Contains(busy.Header().Get("Content-Type"), "text/html") ||
+		!strings.Contains(busy.Body.String(), "All simulation slots are in use") ||
+		!strings.Contains(busy.Body.String(), `href="/">Try again`) || g.creations != initialBudget {
+		t.Fatalf("bad capacity response: %d %v %s", busy.Code, busy.Header(), busy.Body)
+	}
+	if css := get("/visitor-busy.css"); css.Code != http.StatusOK || !strings.Contains(css.Header().Get("Content-Type"), "text/css") {
+		t.Fatal("capacity stylesheet unavailable", css.Code)
+	}
+	existing := rawRequest(g, "/")
+	existing.AddCookie(cookie)
+	current := httptest.NewRecorder()
+	g.ServeHTTP(current, existing)
+	if current.Code != http.StatusOK || g.creations != initialBudget {
+		t.Fatal("at-capacity request with an existing session was rejected or charged", current.Code)
+	}
+	if ready := get("/readyz"); ready.Code != http.StatusServiceUnavailable ||
+		ready.Header().Get("Retry-After") != "60" || !strings.Contains(ready.Body.String(), "capacity exhausted") {
+		t.Fatal("readiness did not report capacity", ready.Code, ready.Body)
+	}
+	g.manager.admit = func(context.Context) error { return errors.New("private database or storage failure") }
+	for _, path := range []string{"/", "/readyz"} {
+		w := get(path)
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "" ||
+			strings.Contains(w.Body.String(), "slots") || strings.Contains(w.Body.String(), "private") {
+			t.Fatal("infrastructure failure misclassified or disclosed", path, w.Code, w.Body)
+		}
+	}
+	g.manager.admit = nil
+	g.manager.retire(cookie.Value, session)
+	if ready := get("/readyz"); ready.Code != http.StatusOK {
+		t.Fatal("readiness did not recover after cleanup", ready.Code)
+	}
+	if home := get("/"); home.Code != http.StatusOK || len(home.Result().Cookies()) != 1 {
+		t.Fatal("visitor was not admitted after cleanup", home.Code)
+	}
+}
+
 func TestPUB02ClosingResourcesConsumeCapacity(t *testing.T) {
 	g, _ := visitorUnitGateway(t)
 	cookie := openVisitor(t, g)
@@ -315,5 +471,42 @@ func TestPUB02AutoplayTickBudget(t *testing.T) {
 	}
 	if err := c.advance(context.Background()); err != nil || steps != 1 {
 		t.Fatal("tick after budget exhausted", err)
+	}
+}
+
+func TestWarehouseChargeTargetFromEnv(t *testing.T) {
+	t.Setenv("FLEETOPS_MODE", "local")
+	t.Setenv("FLEETOPS_PUBLIC_ORIGIN", "http://127.0.0.1:8080")
+	t.Setenv("FLEETOPS_TRUSTED_PROXIES", "")
+	t.Setenv("FLEETOPS_ASSETS_DIR", testAssets(t))
+	t.Setenv("FLEETOPS_EVIDENCE_DIR", t.TempDir())
+	t.Setenv("FLEETOPS_DATABASE_URL", "postgres://localhost/fleetops_test")
+	t.Setenv("FLEETOPS_WAREHOUSE_CHARGE_TARGET", "85")
+	cfg, err := ConfigFromEnv()
+	if err != nil || cfg.WarehouseChargeTarget != 85 {
+		t.Fatalf("target 85: got %d, %v", cfg.WarehouseChargeTarget, err)
+	}
+	for _, invalid := range []string{"", "0", "20", "84", "86", "100", "101", "100%", "-1"} {
+		t.Setenv("FLEETOPS_WAREHOUSE_CHARGE_TARGET", invalid)
+		if _, err := ConfigFromEnv(); err == nil {
+			t.Fatalf("invalid target %q accepted", invalid)
+		}
+	}
+}
+
+func TestPublicWarehouseStartupIsExplicit(t *testing.T) {
+	t.Setenv("FLEETOPS_MODE", "production")
+	t.Setenv("FLEETOPS_PUBLIC_ORIGIN", "https://fleetops.example.test")
+	t.Setenv("FLEETOPS_TRUSTED_PROXIES", "")
+	t.Setenv("FLEETOPS_ASSETS_DIR", testAssets(t))
+	t.Setenv("FLEETOPS_EVIDENCE_DIR", t.TempDir())
+	t.Setenv("FLEETOPS_DATABASE_URL", "postgres://localhost/fleetops_test")
+	t.Setenv("FLEETOPS_LOCAL_START_WAREHOUSE_V2", "1")
+	for _, enabled := range []string{"", "1"} {
+		t.Setenv("FLEETOPS_START_WAREHOUSE_V2", enabled)
+		config, err := ConfigFromEnv()
+		if err != nil || config.StartInWarehouseV2 != (enabled == "1") {
+			t.Fatalf("production warehouse start %q: got %t, %v", enabled, config.StartInWarehouseV2, err)
+		}
 	}
 }

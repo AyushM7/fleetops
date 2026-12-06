@@ -53,19 +53,24 @@ type Result struct {
 }
 
 type Service struct {
-	mu        sync.Mutex
-	commander sim.Commander
-	tick      func()
-	transact  func(context.Context, func(*db.Tx) error) error
-	lifecycle *proposal.Lifecycle
-	clock     proposal.Clock
-	authorize Authorizer
-	at        time.Time
-	runtimeID string
-	revision  uint64
-	canonical map[string]proposal.Proposal
-	poisoned  bool
-	layout    LayoutView
+	mu                sync.Mutex
+	commander         sim.Commander
+	tick              func()
+	transact          func(context.Context, func(*db.Tx) error) error
+	lifecycle         *proposal.Lifecycle
+	clock             proposal.Clock
+	authorize         Authorizer
+	at                time.Time
+	runtimeID         string
+	revision          uint64
+	canonical         map[string]proposal.Proposal
+	poisoned          bool
+	layout            LayoutView
+	warehouseV2       bool
+	automaticEnabled  bool
+	automaticVersions map[string]commandEntity
+	automaticReads    []commandObservation
+	operationsWindow  string
 }
 
 // New creates and exclusively owns a simulator. Callers never receive its
@@ -83,6 +88,7 @@ func New(cfg sim.Config, seed int64, pool *db.Pool, clock proposal.Clock, author
 		return nil, err
 	}
 	service.layout = layoutFromSimulator(simulator, cfg.Width, cfg.Height)
+	service.warehouseV2 = cfg.MaintenanceBay != nil
 	return service, nil
 }
 
@@ -161,6 +167,10 @@ func (s *Service) submit(ctx context.Context, p proposal.Proposal, expectedObser
 // Decide combines the lifecycle decision and execution under one mutex and one
 // DB transaction. Lifecycle.Decide itself remains approval-only and unchanged.
 func (s *Service) Decide(ctx context.Context, id string, decision proposal.Decision, operator proposal.OperatorIdentity) (Result, error) {
+	return s.decideProposal(ctx, id, decision, operator, nil)
+}
+
+func (s *Service) decideProposal(ctx context.Context, id string, decision proposal.Decision, operator proposal.OperatorIdentity, validate func(*db.Tx) (error, error)) (Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.poisonOnPanic()
@@ -169,7 +179,7 @@ func (s *Service) Decide(ctx context.Context, id string, decision proposal.Decis
 	var denied error
 	err := s.transact(ctx, func(tx *db.Tx) error {
 		var err error
-		result, denied, err = s.decide(tx, id, decision, operator)
+		result, denied, err = s.decide(tx, id, decision, operator, validate)
 		return err
 	})
 	if err != nil {

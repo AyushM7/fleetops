@@ -19,11 +19,14 @@ func (s *Sim) chargingExitDistance(from Point, robotID string, distance schedule
 }
 
 func (s *Sim) routeAffordable(robot RobotState, target Point, steps int) bool {
+	if s.maintenanceTravel(robot) {
+		return s.maintenanceAffordable(robot, target, steps, s.cfg.MaintenanceRepairTicks)
+	}
 	if !s.cfg.AutoCharge {
 		return true
 	}
 	if robot.JobID == "" {
-		if s.navigation[robot.ID].relocation {
+		if s.navigation[robot.ID].relocation || s.isBay(target) {
 			return s.relocationAffordable(robot, target, steps)
 		}
 		// Admission retains one unit; the arrival safety net remains in stepChargeTrip.

@@ -77,6 +77,59 @@ func TestConfiguredJobIntervalAndLimit(t *testing.T) {
 	}
 }
 
+func TestWarehouseV2CapsAllActiveJobStates(t *testing.T) {
+	cfg := WarehouseV2Config()
+	cfg.AutoDispatch = false
+	cfg.InitialJobs, cfg.NewJobEvery, cfg.MaxJobs = 3, 1, 3
+	s := newTestSim(t, cfg, 42)
+	s.state.Jobs[1].Status, s.state.Jobs[2].Status = JobAssigned, JobInProgress
+	s.Tick()
+	if len(s.state.Jobs) != 3 {
+		t.Fatal("pending, assigned, and in-progress jobs must all count against MaxJobs")
+	}
+	completeV2Job(t, s, &s.state.Jobs[2])
+	s.Tick()
+	if len(s.state.Jobs) != 4 || s.state.Jobs[3].ID != "J4" || s.Snapshot().CompletedJobs != 1 {
+		t.Fatalf("completion should free one slot without deleting its history: %+v", s.state.Jobs)
+	}
+}
+
+func TestWarehouseV2TrimsHistoryAndKeepsIncreasingIDs(t *testing.T) {
+	cfg := WarehouseV2Config()
+	cfg.AutoDispatch = false
+	cfg.InitialJobs, cfg.NewJobEvery, cfg.MaxJobs = 1, 1, 2
+	first, replay := newTestSim(t, cfg, 42), newTestSim(t, cfg, 42)
+	for number := 2; number <= retainedCompletedJobs+42; number++ {
+		first.Tick()
+		replay.Tick()
+		state := first.Snapshot()
+		if !reflect.DeepEqual(state, replay.Snapshot()) {
+			t.Fatalf("same-seed replay diverged at tick %d", state.Tick)
+		}
+		if state.CompletedJobs != number-2 || len(state.Jobs) != 2+min(state.CompletedJobs, retainedCompletedJobs) {
+			t.Fatalf("tick %d: total completions %d, retained jobs %d", state.Tick, state.CompletedJobs, len(state.Jobs))
+		}
+		if state.Jobs[0].ID != "J1" || state.Jobs[len(state.Jobs)-1].ID != fmt.Sprintf("J%d", number) {
+			t.Fatalf("tick %d: expected the original pending job and the next monotonic ID", state.Tick)
+		}
+		if state.CompletedJobs > retainedCompletedJobs && state.Jobs[1].ID != fmt.Sprintf("J%d", number-retainedCompletedJobs) {
+			t.Fatalf("tick %d: expected older completions to be trimmed, got %s", state.Tick, state.Jobs[1].ID)
+		}
+		completeV2Job(t, first, &first.state.Jobs[len(first.state.Jobs)-1])
+		completeV2Job(t, replay, &replay.state.Jobs[len(replay.state.Jobs)-1])
+	}
+}
+
+func completeV2Job(t *testing.T, s *Sim, job *JobState) {
+	t.Helper()
+	robot := &s.state.Robots[0]
+	robot.X, robot.Y, robot.JobID, robot.Status = job.To.X, job.To.Y, job.ID, RobotMoving
+	job.Status, job.AssignedRobot = JobInProgress, robot.ID
+	if !s.updateArrival(robot, job) {
+		t.Fatal("job did not complete at its delivery point")
+	}
+}
+
 func TestNumericJobSelection(t *testing.T) {
 	for _, tc := range []struct {
 		id   string
@@ -128,5 +181,27 @@ func TestSnapshotJSONDeterminism(t *testing.T) {
 	j10 := strings.Index(data, `"id":"J10"`)
 	if len(first.Snapshot().Jobs) != 20 || j2 < 0 || j10 < 0 || j2 >= j10 {
 		t.Fatalf("snapshot jobs must retain numeric order through J20: %s", data)
+	}
+}
+
+func TestDeferredJobRetainsRankAndReturnsAfterEnergyChanges(t *testing.T) {
+	cfg := WarehouseV2Config()
+	cfg.InitialJobs, cfg.MaxJobs = 0, 1
+	s := newTestSim(t, cfg, 42)
+	s.state.Jobs = []JobState{{ID: "J1", From: Point{0, 0}, To: Point{19, 11}, Type: JobPriority, CreatedTick: 1, DeadlineTick: 45, Status: JobPending}}
+	s.jobSequence = 1
+	original := s.state.Jobs[0]
+	s.cfg.MovingDrain = 100
+	s.addJob()
+	if len(s.state.Jobs) != 2 || !s.state.Jobs[0].Deferred || s.state.Jobs[1].ID != "J2" {
+		t.Fatal(s.state.Jobs)
+	}
+	if active, _ := countJobs(s.state.Jobs); active != 1 {
+		t.Fatal(active)
+	}
+	s.state.Jobs[1].Status = JobDone
+	s.cfg.MovingDrain = 1
+	if active := s.reconsiderDeferredJobs(0); active != 1 || s.state.Jobs[0] != original {
+		t.Fatal(active, s.state.Jobs)
 	}
 }

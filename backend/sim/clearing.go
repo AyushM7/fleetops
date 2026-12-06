@@ -68,7 +68,7 @@ func (s *Sim) clearIdleAisles(skip []bool) {
 	for i := range order {
 		order[i] = i
 	}
-	slices.SortFunc(order, func(a, b int) int { return idNumber(s.state.Robots[a].ID) - idNumber(s.state.Robots[b].ID) })
+	slices.SortFunc(order, func(a, b int) int { return compareRobots(s.state.Robots[a], s.state.Robots[b]) })
 	for _, i := range order {
 		robot := &s.state.Robots[i]
 		if skip[i] || robot.Status != RobotIdle || robot.JobID != "" {
@@ -216,6 +216,9 @@ func (s *Sim) claimedRelocationRoute(robot RobotState, claimed map[Point]string)
 			if target == (Point{X: robot.X, Y: robot.Y}) || s.cfg.CellTypeAt(target) != CellFree || s.protected[target] || claimed[target] != "" && claimed[target] != robot.ID || s.navigationBlocked(robot, target, true) {
 				continue
 			}
+			if s.cfg.MaintenanceBay != nil && s.cfg.narrowPassage(target) {
+				continue
+			}
 			route, err := routing.FindPath(routingGrid{cfg: s.cfg}, routing.Cell{X: robot.X, Y: robot.Y}, routing.Cell{X: x, Y: y}, routing.Options{
 				Blocked: func(c routing.Cell) bool { return s.navigationBlocked(robot, Point{X: c.X, Y: c.Y}, true) },
 			})
@@ -262,7 +265,7 @@ func (s *Sim) stepRelocation(robot *RobotState) {
 		robot.Battery = max(0, robot.Battery-s.cfg.MovingDrain)
 	}
 	if robot.Battery == 0 {
-		robot.Status = RobotFaulted
+		s.depleteBattery(robot)
 	} else if (Point{X: robot.X, Y: robot.Y}) == target {
 		robot.Status = RobotIdle
 	}

@@ -9,8 +9,16 @@ import (
 )
 
 func checkInvariants(s State, cfg Config, navigation ...map[string]robotNavigation) error {
-	if len(s.Jobs) > cfg.MaxJobs {
-		return fmt.Errorf("I10: %d jobs exceed limit %d", len(s.Jobs), cfg.MaxJobs)
+	jobsAgainstLimit := len(s.Jobs)
+	if cfg.MaintenanceBay != nil {
+		active, completed := countJobs(s.Jobs)
+		jobsAgainstLimit = active
+		if completed > retainedCompletedJobs || completed > s.CompletedJobs {
+			return fmt.Errorf("I10: %d retained completions exceed the history bound or completion total %d", completed, s.CompletedJobs)
+		}
+	}
+	if jobsAgainstLimit > cfg.MaxJobs {
+		return fmt.Errorf("I10: %d jobs exceed limit %d", jobsAgainstLimit, cfg.MaxJobs)
 	}
 	robots := make(map[string]RobotState, len(s.Robots))
 	jobs := make(map[string]JobState, len(s.Jobs))
@@ -45,7 +53,7 @@ func checkInvariants(s State, cfg Config, navigation ...map[string]robotNavigati
 	if err := checkFaultInvariants(s.Faults, s.Tick, robots); err != nil {
 		return err
 	}
-	if err := checkEntityOrder(s); err != nil {
+	if err := checkEntityOrder(s, cfg); err != nil {
 		return err
 	}
 	return checkAisleInvariants(s, cfg)
@@ -81,6 +89,12 @@ func checkTripInvariants(state State, cfg Config, navigation ...map[string]robot
 				}
 			}
 		}
+		if maintenanceTrip(state, robot.ID) {
+			if !recorded || reservations != 0 || nav.relocation || nav.target != state.Maintenance.Active.ServiceCell {
+				return fmt.Errorf("I19: %s lost its assigned service destination", robot.ID)
+			}
+			continue
+		}
 		if !recorded || nav.relocation && reservations != 0 || !nav.relocation && reservations != 1 {
 			return fmt.Errorf("I19: %s missing or ambiguous trip", robot.ID)
 		}
@@ -101,8 +115,12 @@ func checkRobotInvariants(robot RobotState, cfg Config, jobs map[string]JobState
 	if !cfg.InBounds(Point{robot.X, robot.Y}) || cfg.CellTypeAt(Point{robot.X, robot.Y}) == CellWall {
 		return fmt.Errorf("I2: %s outside %dx%d grid", robot.ID, cfg.Width, cfg.Height)
 	}
-	if !slices.Contains([]RobotStatus{RobotIdle, RobotMoving, RobotCharging, RobotFaulted, RobotOffline}, robot.Status) {
+	if !slices.Contains([]RobotStatus{RobotIdle, RobotMoving, RobotCharging, RobotFaulted, RobotOffline, RobotServicing}, robot.Status) {
 		return fmt.Errorf("I3: %s invalid robot status %q", robot.ID, robot.Status)
+	}
+	if robot.ActiveFault != "" && (cfg.MaintenanceBay == nil || !robot.ActiveFault.isBreakdown() ||
+		robot.Status != RobotFaulted && (robot.Status != RobotOffline || robot.ActiveFault != FaultRobotUnresponsive)) {
+		return fmt.Errorf("I6: %s has inconsistent active fault %q", robot.ID, robot.ActiveFault)
 	}
 	if robot.JobID != "" {
 		job, exists := jobs[robot.JobID]
@@ -115,12 +133,16 @@ func checkRobotInvariants(robot RobotState, cfg Config, jobs map[string]JobState
 		if robot.JobID != "" {
 			return fmt.Errorf("I6: %s is %s with a job", robot.ID, robot.Status)
 		}
+	case RobotServicing:
+		if robot.Role != RoleMaintenance || robot.JobID != "" {
+			return fmt.Errorf("I6: %s servicing without a maintenance capability", robot.ID)
+		}
 	case RobotMoving:
-		if robot.JobID == "" && !cfg.AutoCharge {
+		if robot.JobID == "" && !cfg.AutoCharge && cfg.MaintenanceBay == nil {
 			return fmt.Errorf("I6: %s moving without a job", robot.ID)
 		}
 	case RobotFaulted:
-		if robot.Battery != 0 {
+		if (robot.ActiveFault == "" || robot.ActiveFault == FaultCriticalBattery) && robot.Battery != 0 {
 			return fmt.Errorf("I6: %s faulted with battery %d", robot.ID, robot.Battery)
 		}
 	}
@@ -139,13 +161,15 @@ func checkReservationInvariants(s State, cfg Config, robots map[string]RobotStat
 			}
 			robot, exists := robots[id]
 			arrived := len(nav.route) == 0 && nav.target == (Point{X: robot.X, Y: robot.Y})
-			if !exists || !cfg.Recovery || robot.Status != RobotMoving || robot.JobID != "" || cfg.CellTypeAt(nav.target) != CellFree || !arrived && (len(nav.route) == 0 || nav.route[len(nav.route)-1] != nav.target) {
+			targetKind := cfg.CellTypeAt(nav.target)
+			parking := targetKind == CellParking || targetKind == CellMaintenanceBay
+			if !exists || (!cfg.Recovery && cfg.MaintenanceBay == nil) || robot.Status != RobotMoving || robot.JobID != "" || targetKind != CellFree && !parking || !arrived && (len(nav.route) == 0 || nav.route[len(nav.route)-1] != nav.target) {
 				return fmt.Errorf("I6: %s has invalid relocation trip", id)
 			}
 			previous := Point{X: robot.X, Y: robot.Y}
 			for _, point := range nav.route {
 				dx, dy := point.X-previous.X, point.Y-previous.Y
-				if dx*dx+dy*dy != 1 || cfg.CellTypeAt(point) != CellFree && cfg.CellTypeAt(point) != CellAisle {
+				if dx*dx+dy*dy != 1 || cfg.CellTypeAt(point) != CellFree && cfg.CellTypeAt(point) != CellAisle && !(parking && point == nav.target) {
 					return fmt.Errorf("I6: %s has invalid relocation route", id)
 				}
 				previous = point
@@ -165,11 +189,16 @@ func checkReservationInvariants(s State, cfg Config, robots map[string]RobotStat
 		reserved[robot.ID] = true
 	}
 	for _, robot := range s.Robots {
-		if robot.Status == RobotMoving && robot.JobID == "" && !reserved[robot.ID] && !relocating[robot.ID] {
-			return fmt.Errorf("I6: %s moving without a job or valid charging/relocation trip", robot.ID)
+		if robot.Status == RobotMoving && robot.JobID == "" && !reserved[robot.ID] && !relocating[robot.ID] && !maintenanceTrip(s, robot.ID) {
+			return fmt.Errorf("I6: %s moving without a job or valid charging, relocation or maintenance trip", robot.ID)
 		}
 	}
 	return nil
+}
+
+func maintenanceTrip(state State, robotID string) bool {
+	return robotID == MaintenanceRobotID && state.Maintenance != nil && state.Maintenance.Active != nil &&
+		(state.Maintenance.Phase == MaintenanceAssigned || state.Maintenance.Phase == MaintenanceTraveling)
 }
 
 func checkTrafficInvariants(robots []RobotState, cfg Config) error {
@@ -201,7 +230,7 @@ func checkAisleInvariants(s State, cfg Config) error {
 			if robot.X != column || robot.Y < cfg.AisleYMin || robot.Y > cfg.AisleYMax {
 				continue
 			}
-			if occupant == "" || idNumber(robot.ID) < idNumber(occupant) {
+			if occupant == "" || CompareRobotIDs(robot.ID, occupant) < 0 {
 				occupant = robot.ID
 			}
 		}
@@ -235,7 +264,7 @@ func checkStationInvariants(stations []StationState, robots map[string]RobotStat
 			continue
 		}
 		robot, exists := robots[station.OccupiedBy]
-		if !exists || robot.X != station.X || robot.Y != station.Y || (robot.Status != RobotCharging && robot.Status != RobotOffline) {
+		if !exists || robot.X != station.X || robot.Y != station.Y || (robot.Status != RobotCharging && robot.Status != RobotOffline && robot.ActiveFault == "" && robot.Activity != ActivityUndocking) {
 			return fmt.Errorf("I7: station %s has invalid occupant %s", station.ID, station.OccupiedBy)
 		}
 		occupancy[robot.ID]++
@@ -254,7 +283,7 @@ func checkStationInvariants(stations []StationState, robots map[string]RobotStat
 func checkFaultInvariants(faults []FaultState, tick int, robots map[string]RobotState) error {
 	seen := make(map[string]bool)
 	for _, fault := range faults {
-		if !slices.Contains([]FaultType{FaultLowBattery, FaultRobotUnresponsive, FaultAisleConflict}, fault.Type) {
+		if fault.Type != FaultLowBattery && fault.Type != FaultAisleConflict && !fault.Type.isBreakdown() {
 			return fmt.Errorf("I3: %s invalid fault type %q", fault.ID, fault.Type)
 		}
 		if seen[fault.ID] || fault.Tick > tick {
@@ -270,8 +299,12 @@ func checkFaultInvariants(faults []FaultState, tick int, robots map[string]Robot
 	return nil
 }
 
-func checkEntityOrder(s State) error {
-	groups := map[string][]string{"R": {}, "J": {}, "S": {}, "F": {}}
+func checkEntityOrder(s State, cfg Config) error {
+	stationPrefix := "S"
+	if cfg.MaintenanceBay != nil {
+		stationPrefix = "C"
+	}
+	groups := map[string][]string{"R": {}, "J": {}, stationPrefix: {}, "F": {}}
 	for _, robot := range s.Robots {
 		groups["R"] = append(groups["R"], robot.ID)
 	}
@@ -279,14 +312,27 @@ func checkEntityOrder(s State) error {
 		groups["J"] = append(groups["J"], job.ID)
 	}
 	for _, station := range s.Stations {
-		groups["S"] = append(groups["S"], station.ID)
+		groups[stationPrefix] = append(groups[stationPrefix], station.ID)
 	}
 	for _, fault := range s.Faults {
 		groups["F"] = append(groups["F"], fault.ID)
 	}
-	for _, prefix := range []string{"R", "J", "S", "F"} {
+	for _, prefix := range []string{"R", "J", stationPrefix, "F"} {
+		previous := 0
 		for i, id := range groups[prefix] {
-			if want := fmt.Sprintf("%s%d", prefix, i+1); id != want {
+			if prefix == "J" && cfg.MaintenanceBay != nil {
+				number := idNumber(id)
+				if number <= previous || id != fmt.Sprintf("J%d", number) {
+					return fmt.Errorf("I9: job ID %q does not increase after J%d", id, previous)
+				}
+				previous = number
+				continue
+			}
+			want := fmt.Sprintf("%s%d", prefix, i+1)
+			if prefix == "R" && cfg.MaintenanceBay != nil && i == warehouseTransportCount {
+				want = "M1"
+			}
+			if id != want {
 				return fmt.Errorf("I9: ID %q at index %d, want %s", id, i, want)
 			}
 		}

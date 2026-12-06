@@ -9,22 +9,27 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const visitorLimit = 8
 const visitorTTL = 20 * time.Minute
 
+var errVisitorCapacity = errors.New("visitor capacity exhausted")
+var errVisitorCreationRate = errors.New("visitor creation rate exceeded")
+
 type visitorSession struct {
 	mu         sync.Mutex
 	controller *demoController
 	operator   string
-	deadline   time.Time
+	deadline   atomic.Pointer[time.Time]
 	closed     bool
 	cleanup    func() error
 	done       chan struct{}
 	operations int
 	restarts   int
+	streams    int
 }
 
 type visitorManager struct {
@@ -59,10 +64,22 @@ func visitorRandom() (string, error) {
 }
 
 func (m *visitorManager) create() (string, *visitorSession, error) {
+	return m.createWithLimit(nil)
+}
+
+func (m *visitorManager) createWithLimit(allowCreation func() bool) (string, *visitorSession, error) {
 	m.mu.Lock()
-	if m.closed || m.blocked || m.owned >= visitorLimit {
+	if m.closed || m.blocked {
 		m.mu.Unlock()
-		return "", nil, errors.New("visitor capacity unavailable")
+		return "", nil, errors.New("visitor admission unavailable")
+	}
+	if m.owned >= visitorLimit {
+		m.mu.Unlock()
+		return "", nil, errVisitorCapacity
+	}
+	if allowCreation != nil && !allowCreation() {
+		m.mu.Unlock()
+		return "", nil, errVisitorCreationRate
 	}
 	m.initializing++
 	m.owned++
@@ -99,7 +116,7 @@ func (m *visitorManager) create() (string, *visitorSession, error) {
 		m.mu.Unlock()
 		return "", nil, errors.New("visitor initialization unavailable")
 	}
-	s.deadline = time.Now().Add(m.ttl)
+	s.deadline.Store(new(time.Now().Add(m.ttl)))
 	s.done = make(chan struct{})
 	m.sessions[id] = s
 	m.workers.Add(1)
@@ -122,10 +139,7 @@ func (m *visitorManager) run(id string, s *visitorSession) {
 	defer m.workers.Done()
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
-	s.mu.Lock()
-	remaining := time.Until(s.deadline)
-	s.mu.Unlock()
-	timer := time.NewTimer(remaining)
+	timer := time.NewTimer(time.Until(s.expiresAt()))
 	defer timer.Stop()
 	for {
 		select {
@@ -138,11 +152,12 @@ func (m *visitorManager) run(id string, s *visitorSession) {
 			return
 		case <-ticker.C:
 			s.mu.Lock()
-			expired := !time.Now().Before(s.deadline)
+			sessionDeadline := s.expiresAt()
+			expired := !time.Now().Before(sessionDeadline)
 			if !s.closed && !expired {
 				deadline := time.Now().Add(10 * time.Second)
-				if s.deadline.Before(deadline) {
-					deadline = s.deadline
+				if sessionDeadline.Before(deadline) {
+					deadline = sessionDeadline
 				}
 				ctx, cancel := context.WithDeadline(context.Background(), deadline)
 				s.advance(ctx)
@@ -241,9 +256,23 @@ func (m *visitorManager) close() error {
 	return errors.Join(m.cleanupErrors...)
 }
 
+func (s *visitorSession) expiresAt() time.Time { return *s.deadline.Load() }
+
+func (s *visitorSession) tryRequest(w http.ResponseWriter) bool {
+	if s.mu.TryLock() {
+		return true
+	}
+	// A long tick or write may hold the lock past the session deadline.
+	if !time.Now().Before(s.expiresAt()) {
+		http.Error(w, "visitor session expired", http.StatusUnauthorized)
+	} else {
+		http.Error(w, "visitor busy; refresh status", http.StatusTooManyRequests)
+	}
+	return false
+}
+
 func (s *visitorSession) serve(w http.ResponseWriter, r *http.Request) {
-	if !s.mu.TryLock() {
-		http.Error(w, "visitor busy; refresh status", 429)
+	if !s.tryRequest(w) {
 		return
 	}
 	defer s.mu.Unlock()
@@ -253,7 +282,8 @@ func (s *visitorSession) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "visitor runtime unavailable; reconcile unknown outcomes", 503)
 		}
 	}()
-	if s.closed || !time.Now().Before(s.deadline) {
+	deadline := s.expiresAt()
+	if s.closed || !time.Now().Before(deadline) {
 		http.Error(w, "visitor session expired; open a new session", 401)
 		return
 	}
@@ -271,7 +301,7 @@ func (s *visitorSession) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		s.restarts++
 	}
-	ctx, cancel := context.WithDeadline(r.Context(), s.deadline)
+	ctx, cancel := context.WithDeadline(r.Context(), deadline)
 	defer cancel()
 	forward := r.Clone(ctx)
 	forward.Header = r.Header.Clone()
@@ -292,5 +322,7 @@ func (s *visitorSession) advance(ctx context.Context) {
 func (s *visitorSession) stopRuntime() {
 	s.controller.mu.Lock()
 	defer s.controller.mu.Unlock()
+	s.controller.cancelOperations()
 	s.controller.ready, s.controller.running = false, false
+	s.controller.run.events.signal()
 }
