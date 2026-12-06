@@ -36,6 +36,21 @@ func TestReassignmentCommandAtomicAndCompletes(t *testing.T) {
 	}
 }
 
+func TestReassignmentRechecksRouteAfterPreview(t *testing.T) {
+	s := blockedReassignmentScenario(t)
+	if _, err := s.PreviewReassignment("J1", "R1", "R3"); err != nil {
+		t.Fatal(err)
+	}
+	s.state.Robots[3].X, s.state.Robots[3].Y = 4, 4
+	before := s.Snapshot()
+	if err := s.ReassignUnstartedJob("J1", "R1", "R3"); err != ErrReassignmentRoute {
+		t.Fatalf("stale preview admitted reassignment: %v", err)
+	}
+	if !reflect.DeepEqual(before, s.Snapshot()) {
+		t.Fatal("rejected command mutated state")
+	}
+}
+
 func TestReassignmentRejectsWithoutMutation(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

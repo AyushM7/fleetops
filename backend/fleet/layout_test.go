@@ -38,3 +38,36 @@ func TestLayoutUsesOwnedSimulatorConfiguration(t *testing.T) {
 		t.Fatal("layout shares caller memory")
 	}
 }
+
+func TestVisitorLayoutsMatchOwnedPresets(t *testing.T) {
+	for _, id := range []string{"healthy-operations", "routine-charging", "blocked-reassignment", "blocked-no-candidate"} {
+		t.Run(id, func(t *testing.T) {
+			service, err := NewVisitor(id, &db.Pool{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			simulator, width, height, err := sim.NewVisitorPreset(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			view, err := service.ReadState(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if view.Layout.Width != width || view.Layout.Height != height || len(view.Layout.Cells) != width*height {
+				t.Fatal("visitor layout dimensions differ from owned simulator")
+			}
+			for index, cell := range view.Layout.Cells {
+				x, y := index%width, index/width
+				if cell.X != x || cell.Y != y || cell.Kind != string(simulator.CellAt(sim.Point{X: x, Y: y})) {
+					t.Fatalf("visitor layout differs at cell %d: %+v", index, cell)
+				}
+			}
+			view.Layout.Cells[0].Kind = "changed"
+			again, err := service.ReadState(context.Background())
+			if err != nil || again.Layout.Cells[0].Kind != string(simulator.CellAt(sim.Point{X: 0, Y: 0})) {
+				t.Fatalf("visitor layout was not detached: %v", err)
+			}
+		})
+	}
+}

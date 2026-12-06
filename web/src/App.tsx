@@ -5,7 +5,7 @@ import { ActiveIncidents, JobProgress } from "./Operations";
 import { RobotCard, Warehouse } from "./Warehouse";
 import "./styles.css";
 import { isLocalDemo } from "./demo";
-import { controlSimulation, DemoError, pollDemoStatus, restartScenario, selectScenario, RestartControl, type DemoStatus, type TimeOperation } from "./restart";
+import { controlSimulation, DemoError, demoSessionAvailable, pollDemoStatus, restartScenario, selectScenario, RestartControl, type DemoStatus, type TimeOperation } from "./restart";
 import { ScenarioSelector, type ScenarioID } from "./scenarios";
 import SimulationControls from "./SimulationControls";
 import AgentActivity from "./AgentActivity";
@@ -67,7 +67,6 @@ function LegacyApp({ onWarehouse }: { onWarehouse: (previous?: ScenarioID) => vo
   const [generation, setGeneration] = useState("");
   const generationRef = useRef("");
   const scenarioRef = useRef<ScenarioID | undefined>(undefined);
-  const [scenarioReady, setScenarioReady] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const restartInFlight = useRef(false);
   const [restartError, setRestartError] = useState<string | null>(null);
@@ -86,7 +85,6 @@ function LegacyApp({ onWarehouse }: { onWarehouse: (previous?: ScenarioID) => vo
       setControlError(null);
     }
     scenarioRef.current = status.scenarioId;
-    setScenarioReady(status.ready);
     setSimulationStatus(status);
     if (status.snapshot) setFeed({ phase: "live", snapshot: status.snapshot, updatedAt: new Date() });
   }, []);
@@ -96,7 +94,7 @@ function LegacyApp({ onWarehouse }: { onWarehouse: (previous?: ScenarioID) => vo
       if (restartInFlight.current || controlInFlight.current) return;
       setStatusError(error);
       setStatusKnown(status !== null);
-      if (status) acceptStatus(status); else setScenarioReady(false);
+      if (status) acceptStatus(status);
       if (!status?.ready) setFeed(previous => previous.snapshot ? { ...previous, phase: "unavailable" } : previous);
     }, onUnauthorized, 250, body => {
       if (!isWarehouseStatus(body)) return false;
@@ -107,7 +105,7 @@ function LegacyApp({ onWarehouse }: { onWarehouse: (previous?: ScenarioID) => vo
   useEffect(() => {
     if (!token || restarting || demo) return;
     return pollFleet(demo ? generation : token, next => setFeed(previous => next.snapshot === null && previous.snapshot !== null ? { ...next, snapshot: previous.snapshot, updatedAt: previous.updatedAt } : next), onUnauthorized);
-  }, [token, refresh, onUnauthorized, demo, generation, scenarioReady, restarting]);
+  }, [token, refresh, onUnauthorized, demo, generation, restarting]);
   const control = async (operation: TimeOperation) => {
     if (controlInFlight.current || restartInFlight.current || !statusKnown || !simulationStatus?.snapshot) return;
     const expectedGeneration = generation;
@@ -124,7 +122,7 @@ function LegacyApp({ onWarehouse }: { onWarehouse: (previous?: ScenarioID) => vo
   };
   const restart = async (selected?: ScenarioID | typeof warehouseScenario) => {
     if (restartInFlight.current || controlInFlight.current || !generation || !token || !statusKnown) return;
-    restartInFlight.current = true; setRestarting(true); setRestartError(null); setFeed(emptyFeed); setScenarioReady(false); setStatusKnown(false);
+    restartInFlight.current = true; setRestarting(true); setRestartError(null); setFeed(emptyFeed); setStatusKnown(false);
     setSimulationStatus(null); setControlError(null);
     try {
       if (selected === warehouseScenario) {
@@ -141,6 +139,8 @@ function LegacyApp({ onWarehouse }: { onWarehouse: (previous?: ScenarioID) => vo
   };
   const connect = (event: FormEvent) => { event.preventDefault(); if (!draft.trim()) return; setFeed(emptyFeed); setAuthError(false); setToken(draft.trim()); setDraft(""); };
   const disconnect = () => { setToken(""); setDraft(""); setFeed(emptyFeed); setAuthError(false); };
+  const demoAvailable = demoSessionAvailable(simulationStatus, statusKnown, feed) && !restarting;
+  const fleetAvailable = feed.phase === "live" && feed.snapshot?.poisoned === false;
   return <div className="app-shell">
     <a className="skip-link" href="#main-content">Skip to warehouse</a><header className="topbar"><a className="brand" href="/" aria-label="FleetOps home"><span className="brand-mark">F</span>FleetOps<span className="brand-divider" /> <span className="brand-context">Fleet control</span></a>
       {token && <div className="connection">{demo && <span className="demo-badge">Visitor demo · No live LLM</span>}<span className={`connection-badge ${feed.phase === "live" ? "connected" : ""}`}><i />{feed.phase === "live" ? "Connected" : feed.phase === "loading" ? "Connecting" : "Disconnected"}</span><a className="inbox-link" href="#approval-inbox">Decisions</a>{!demo && <button className="quiet-button" onClick={disconnect}>Disconnect</button>}</div>}
@@ -152,6 +152,6 @@ function LegacyApp({ onWarehouse }: { onWarehouse: (previous?: ScenarioID) => vo
     <main id="main-content" tabIndex={-1}>{demo && !token ? <div className="notice notice-error" role="alert">Visitor session ended. Clear this site's cookies to begin a new visit.</div> : !token ? <section className="login-panel"><p className="eyebrow">LIVE WAREHOUSE</p><h1>Your fleet, in view.</h1><p>Connect to the running simulator with your bearer token.</p>
       <form onSubmit={connect}><label htmlFor="viewer-token">Bearer token</label><input id="viewer-token" type="password" autoComplete="off" spellCheck={false} value={draft} onChange={event => setDraft(event.target.value)} placeholder="Paste a viewer or operator token" required /><button className="primary-button" type="submit">Connect to fleet <span aria-hidden="true">→</span></button></form>
       {authError && <p className="auth-error" role="alert">Authentication failed. Check your token and connect again.</p>}
-      <p className="privacy-note">Viewer credentials monitor the fleet; operator credentials enable the approval inbox. Your token stays in memory for this tab and is cleared on disconnect or refresh.</p></section> : <><Dashboard key={demo ? generation : "normal"} feed={feed} agentActivity={<AgentActivity key={demo ? generation : token} token={demo ? generation : token} available={feed.phase === "live" && !restarting && (!demo || scenarioReady && statusKnown)} revision={refresh} onUnauthorized={onUnauthorized} />} simulationControls={demo ? <SimulationControls status={simulationStatus} busy={controlling || restarting} unavailable={!statusKnown || !scenarioReady || feed.phase !== "live" || feed.snapshot?.poisoned !== false} error={controlError} onControl={operation => { void control(operation); }} /> : undefined} decisionPanel={demo && (!generation || restarting) ? <section id="approval-inbox" className="approval-inbox"><h2>Approval inbox</h2><p role="status">Waiting for the fresh scenario…</p></section> : <ApprovalInbox key={demo ? generation : "normal"} token={demo ? generation : token} evidenceContext={demo ? { generation, scenarioId: simulationStatus?.scenarioId, evidence: simulationStatus?.evidence, current: feed.snapshot, available: statusKnown && scenarioReady && feed.phase === "live" } : undefined} runtimeAvailable={feed.phase === "live" && feed.snapshot?.poisoned === false && (!demo || scenarioReady)} onUnauthorized={onUnauthorized} onDecision={onDecision} />} /></>}</main>
+      <p className="privacy-note">Viewer credentials monitor the fleet; operator credentials enable the approval inbox. Your token stays in memory for this tab and is cleared on disconnect or refresh.</p></section> : <><Dashboard key={demo ? generation : "normal"} feed={feed} agentActivity={<AgentActivity key={demo ? generation : token} token={demo ? generation : token} available={demo ? demoAvailable : fleetAvailable} revision={refresh} onUnauthorized={onUnauthorized} />} simulationControls={demo ? <SimulationControls status={simulationStatus} busy={controlling || restarting} unavailable={!demoAvailable} error={controlError} onControl={operation => { void control(operation); }} /> : undefined} decisionPanel={demo && (!generation || restarting) ? <section id="approval-inbox" className="approval-inbox"><h2>Approval inbox</h2><p role="status">Waiting for the fresh scenario…</p></section> : <ApprovalInbox key={demo ? generation : "normal"} token={demo ? generation : token} evidenceContext={demo ? { generation, scenarioId: simulationStatus?.scenarioId, evidence: simulationStatus?.evidence, current: feed.snapshot, available: demoAvailable } : undefined} runtimeAvailable={demo ? demoAvailable : fleetAvailable} onUnauthorized={onUnauthorized} onDecision={onDecision} />} /></>}</main>
   </div>;
 }

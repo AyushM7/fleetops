@@ -1,5 +1,5 @@
 import type { JSX } from "react";
-import { parseSnapshot, type FleetSnapshot } from "./fleet";
+import { parseSnapshot, type Feed, type FleetSnapshot } from "./fleet";
 import { isScenarioID, type ScenarioID } from "./scenarios";
 import { parseEvidence, type ExplanationEvidence } from "./Evidence";
 import { postVisitor } from "./demo";
@@ -8,6 +8,9 @@ export type SimulationState = "awaiting_decision" | "paused" | "running" | "unav
 export type SimulationSpeed = "0.5" | "1" | "2";
 export type TimeOperation = "play" | "pause" | "step" | `speed/${SimulationSpeed}`;
 export interface DemoStatus { generation: string; ready: boolean; scenarioId?: ScenarioID; state?: SimulationState; speed?: SimulationSpeed; snapshot?: FleetSnapshot; evidence?: ExplanationEvidence }
+export function demoSessionAvailable(status: DemoStatus | null, known: boolean, feed: Feed): boolean {
+  return known && status?.ready === true && feed.phase === "live" && feed.snapshot?.poisoned === false;
+}
 export class DemoError extends Error {
   constructor(public readonly authentication: boolean, message: string) { super(message); }
 }
