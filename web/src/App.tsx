@@ -5,7 +5,7 @@ import { ActiveIncidents, JobProgress } from "./Operations";
 import { RobotCard, Warehouse } from "./Warehouse";
 import "./styles.css";
 import { isLocalDemo } from "./demo";
-import { controlSimulation, DemoError, pollDemoStatus, restartScenario, selectScenario, RestartControl, type DemoStatus, type TimeOperation } from "./restart";
+import { controlSimulation, DemoError, demoSessionAvailable, pollDemoStatus, restartScenario, selectScenario, RestartControl, type DemoStatus, type TimeOperation } from "./restart";
 import { ScenarioSelector, type ScenarioID } from "./scenarios";
 import SimulationControls from "./SimulationControls";
 import AgentActivity from "./AgentActivity";
@@ -56,7 +56,6 @@ export default function App(): JSX.Element {
   const [refresh, setRefresh] = useState(0);
   const [generation, setGeneration] = useState("");
   const generationRef = useRef("");
-  const [scenarioReady, setScenarioReady] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const restartInFlight = useRef(false);
   const [restartError, setRestartError] = useState<string | null>(null);
@@ -74,7 +73,6 @@ export default function App(): JSX.Element {
       setGeneration(status.generation); setFeed(emptyFeed); setRestartError(null);
       setControlError(null);
     }
-    setScenarioReady(status.ready);
     setSimulationStatus(status);
     if (status.snapshot) setFeed({ phase: "live", snapshot: status.snapshot, updatedAt: new Date() });
   }, []);
@@ -84,14 +82,14 @@ export default function App(): JSX.Element {
       if (restartInFlight.current || controlInFlight.current) return;
       setStatusError(error);
       setStatusKnown(status !== null);
-      if (status) acceptStatus(status); else setScenarioReady(false);
+      if (status) acceptStatus(status);
       if (!status?.ready) setFeed(previous => previous.snapshot ? { ...previous, phase: "unavailable" } : previous);
     }, onUnauthorized, 250);
   }, [demo, token, restarting, controlling, refresh, acceptStatus, onUnauthorized]);
   useEffect(() => {
     if (!token || restarting || demo) return;
     return pollFleet(demo ? generation : token, next => setFeed(previous => next.snapshot === null && previous.snapshot !== null ? { ...next, snapshot: previous.snapshot, updatedAt: previous.updatedAt } : next), onUnauthorized);
-  }, [token, refresh, onUnauthorized, demo, generation, scenarioReady, restarting]);
+  }, [token, refresh, onUnauthorized, demo, generation, restarting]);
   const control = async (operation: TimeOperation) => {
     if (controlInFlight.current || restartInFlight.current || !statusKnown || !simulationStatus?.snapshot) return;
     const expectedGeneration = generation;
@@ -108,7 +106,7 @@ export default function App(): JSX.Element {
   };
   const restart = async (selected?: ScenarioID) => {
     if (restartInFlight.current || controlInFlight.current || !generation || !token || !statusKnown) return;
-    restartInFlight.current = true; setRestarting(true); setRestartError(null); setFeed(emptyFeed); setScenarioReady(false); setStatusKnown(false);
+    restartInFlight.current = true; setRestarting(true); setRestartError(null); setFeed(emptyFeed); setStatusKnown(false);
     setSimulationStatus(null); setControlError(null);
     try { acceptStatus(await (selected ? selectScenario(selected, generation) : restartScenario(generation))); }
     catch (error) {
@@ -124,9 +122,11 @@ export default function App(): JSX.Element {
       {demo && token && <RestartControl busy={restarting} disabled={!generation || !statusKnown || controlling} error={restartError || statusError} onRestart={() => { void restart(); }} />}
     </header>
     {demo && token && <ScenarioSelector selected={simulationStatus?.scenarioId} disabled={!generation || !statusKnown || controlling} busy={restarting} onSelect={id => { void restart(id); }} />}
+  const demoAvailable = demoSessionAvailable(simulationStatus, statusKnown, feed) && !restarting;
+  const fleetAvailable = feed.phase === "live" && feed.snapshot?.poisoned === false;
     <main id="main-content" tabIndex={-1}>{demo && !token ? <div className="notice notice-error" role="alert">Visitor session ended. Clear this site's cookies to begin a new visit.</div> : !token ? <section className="login-panel"><p className="eyebrow">LIVE WAREHOUSE</p><h1>Your fleet, in view.</h1><p>Connect to the running simulator with your bearer token.</p>
       <form onSubmit={connect}><label htmlFor="viewer-token">Bearer token</label><input id="viewer-token" type="password" autoComplete="off" spellCheck={false} value={draft} onChange={event => setDraft(event.target.value)} placeholder="Paste a viewer or operator token" required /><button className="primary-button" type="submit">Connect to fleet <span aria-hidden="true">→</span></button></form>
       {authError && <p className="auth-error" role="alert">Authentication failed. Check your token and connect again.</p>}
-      <p className="privacy-note">Viewer credentials monitor the fleet; operator credentials enable the approval inbox. Your token stays in memory for this tab and is cleared on disconnect or refresh.</p></section> : <><Dashboard key={demo ? generation : "normal"} feed={feed} agentActivity={<AgentActivity key={demo ? generation : token} token={demo ? generation : token} available={feed.phase === "live" && !restarting && (!demo || scenarioReady && statusKnown)} revision={refresh} onUnauthorized={onUnauthorized} />} simulationControls={demo ? <SimulationControls status={simulationStatus} busy={controlling || restarting} unavailable={!statusKnown || !scenarioReady || feed.phase !== "live" || feed.snapshot?.poisoned !== false} error={controlError} onControl={operation => { void control(operation); }} /> : undefined} decisionPanel={demo && (!generation || restarting) ? <section id="approval-inbox" className="approval-inbox"><h2>Approval inbox</h2><p role="status">Waiting for the fresh scenario…</p></section> : <ApprovalInbox key={demo ? generation : "normal"} token={demo ? generation : token} evidenceContext={demo ? { generation, scenarioId: simulationStatus?.scenarioId, evidence: simulationStatus?.evidence, current: feed.snapshot, available: statusKnown && scenarioReady && feed.phase === "live" } : undefined} runtimeAvailable={feed.phase === "live" && feed.snapshot?.poisoned === false && (!demo || scenarioReady)} onUnauthorized={onUnauthorized} onDecision={onDecision} />} /></>}</main>
+      <p className="privacy-note">Viewer credentials monitor the fleet; operator credentials enable the approval inbox. Your token stays in memory for this tab and is cleared on disconnect or refresh.</p></section> : <><Dashboard key={demo ? generation : "normal"} feed={feed} agentActivity={<AgentActivity key={demo ? generation : token} token={demo ? generation : token} available={demo ? demoAvailable : fleetAvailable} revision={refresh} onUnauthorized={onUnauthorized} />} simulationControls={demo ? <SimulationControls status={simulationStatus} busy={controlling || restarting} unavailable={!demoAvailable} error={controlError} onControl={operation => { void control(operation); }} /> : undefined} decisionPanel={demo && (!generation || restarting) ? <section id="approval-inbox" className="approval-inbox"><h2>Approval inbox</h2><p role="status">Waiting for the fresh scenario…</p></section> : <ApprovalInbox key={demo ? generation : "normal"} token={demo ? generation : token} evidenceContext={demo ? { generation, scenarioId: simulationStatus?.scenarioId, evidence: simulationStatus?.evidence, current: feed.snapshot, available: demoAvailable } : undefined} runtimeAvailable={demo ? demoAvailable : fleetAvailable} onUnauthorized={onUnauthorized} onDecision={onDecision} />} /></>}</main>
   </div>;
 }

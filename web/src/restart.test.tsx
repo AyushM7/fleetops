@@ -1,11 +1,25 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToString } from "react-dom/server";
 import { authentication } from "./demo";
-import { pollDemoStatus, restartScenario, RestartControl } from "./restart";
+import { demoSessionAvailable, pollDemoStatus, restartScenario, RestartControl } from "./restart";
+import type { Feed } from "./fleet";
 
 const oldGeneration = "a".repeat(64);
 const freshGeneration = "b".repeat(64);
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+it("requires a fresh ready status and live healthy fleet for visitor actions", () => {
+  const snapshot = { tick: 1, poisoned: false, robots: [], stations: [], jobs: [], activeIncidents: [],
+    layout: { width: 1, height: 1, cells: [{ x: 0, y: 0, kind: "free" as const }] } };
+  const feed: Feed = { phase: "live", snapshot, updatedAt: new Date() };
+  const status = { generation: oldGeneration, ready: true };
+  expect(demoSessionAvailable(status, true, feed)).toBe(true);
+  expect(demoSessionAvailable(status, false, feed)).toBe(false);
+  expect(demoSessionAvailable({ ...status, ready: false }, true, feed)).toBe(false);
+  expect(demoSessionAvailable(null, true, feed)).toBe(false);
+  expect(demoSessionAvailable(status, true, { ...feed, phase: "unavailable" })).toBe(false);
+  expect(demoSessionAvailable(status, true, { ...feed, snapshot: { ...snapshot, poisoned: true } })).toBe(false);
+});
 
 describe("scenario restart", () => {
   it("explains how to renew an expired or revoked visitor without relying on a local runner", async () => {
