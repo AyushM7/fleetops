@@ -17,20 +17,33 @@ type ReassignmentPlan struct {
 	PickupSteps, DeliverySteps, ChargingExitSteps, RequiredBattery int
 }
 
+type reassignmentAdmission struct {
+	plan      ReassignmentPlan
+	job       *JobState
+	source    *RobotState
+	recipient *RobotState
+	pickup    []Point
+}
+
 // PreviewReassignment is READ. Every leg avoids current robot occupancy and
 // occupied aisles, including the route from delivery to an available charger.
 func (s *Sim) PreviewReassignment(jobID, fromRobotID, toRobotID string) (ReassignmentPlan, error) {
-	job, _, recipient, err := s.reassignmentEntities(jobID, fromRobotID, toRobotID)
+	admission, err := s.planReassignment(jobID, fromRobotID, toRobotID)
+	return admission.plan, err
+}
+
+func (s *Sim) planReassignment(jobID, fromRobotID, toRobotID string) (reassignmentAdmission, error) {
+	job, source, recipient, err := s.reassignmentEntities(jobID, fromRobotID, toRobotID)
 	if err != nil {
-		return ReassignmentPlan{}, err
+		return reassignmentAdmission{}, err
 	}
-	pickup, ok := s.reassignmentDistance(*recipient, Point{recipient.X, recipient.Y}, job.From)
-	if !ok {
-		return ReassignmentPlan{}, ErrReassignmentRoute
+	pickup, err := s.reassignmentRoute(*recipient, Point{recipient.X, recipient.Y}, job.From)
+	if err != nil {
+		return reassignmentAdmission{}, ErrReassignmentRoute
 	}
 	delivery, ok := s.reassignmentDistance(*recipient, job.From, job.To)
 	if !ok {
-		return ReassignmentPlan{}, ErrReassignmentRoute
+		return reassignmentAdmission{}, ErrReassignmentRoute
 	}
 	exit := -1
 	for _, station := range s.state.Stations {
@@ -43,13 +56,16 @@ func (s *Sim) PreviewReassignment(jobID, fromRobotID, toRobotID string) (Reassig
 		}
 	}
 	if exit < 0 {
-		return ReassignmentPlan{}, ErrReassignmentRoute
+		return reassignmentAdmission{}, ErrReassignmentRoute
 	}
-	required := (pickup+delivery+exit)*s.cfg.MovingDrain + s.cfg.ReserveBattery
+	required := (len(pickup)+delivery+exit)*s.cfg.MovingDrain + s.cfg.ReserveBattery
 	if recipient.Battery < required || recipient.Battery < s.cfg.MinAssignBattery {
-		return ReassignmentPlan{}, ErrReassignmentEnergy
+		return reassignmentAdmission{}, ErrReassignmentEnergy
 	}
-	return ReassignmentPlan{pickup, delivery, exit, required}, nil
+	return reassignmentAdmission{
+		plan: ReassignmentPlan{len(pickup), delivery, exit, required},
+		job:  job, source: source, recipient: recipient, pickup: pickup,
+	}, nil
 }
 
 func (s *Sim) reassignmentEntities(jobID, fromRobotID, toRobotID string) (*JobState, *RobotState, *RobotState, error) {
@@ -128,22 +144,16 @@ func (s *Sim) reassignmentRoute(robot RobotState, from, to Point) ([]Point, erro
 // with ticks and performs authorization, approval, expiry, and durable auditing.
 // Success means ownership transferred; delivery occurs through normal ticks.
 func (s *Sim) ReassignUnstartedJob(jobID, fromRobotID, toRobotID string) error {
-	if _, err := s.PreviewReassignment(jobID, fromRobotID, toRobotID); err != nil {
-		return err
-	}
-	job, source, recipient, err := s.reassignmentEntities(jobID, fromRobotID, toRobotID)
+	admission, err := s.planReassignment(jobID, fromRobotID, toRobotID)
 	if err != nil {
 		return err
 	}
-	path, err := s.reassignmentRoute(*recipient, Point{recipient.X, recipient.Y}, job.From)
-	if err != nil {
-		return err
-	}
+	job, source, recipient := admission.job, admission.source, admission.recipient
 	s.clearNavigation(source)
 	s.clearNavigation(recipient)
 	source.Status, source.JobID = RobotIdle, ""
 	job.AssignedRobot = recipient.ID
 	recipient.Status, recipient.JobID = RobotMoving, job.ID
-	s.navigation[recipient.ID] = robotNavigation{target: job.From, route: path}
+	s.navigation[recipient.ID] = robotNavigation{target: job.From, route: admission.pickup}
 	return nil
 }
