@@ -505,8 +505,28 @@ func TestPublicWarehouseStartupIsExplicit(t *testing.T) {
 	for _, enabled := range []string{"", "1"} {
 		t.Setenv("FLEETOPS_START_WAREHOUSE_V2", enabled)
 		config, err := ConfigFromEnv()
-		if err != nil || config.StartInWarehouseV2 != (enabled == "1") {
+		if enabled == "" && err == nil || enabled == "1" && (err != nil || !config.StartInWarehouseV2) {
 			t.Fatalf("production warehouse start %q: got %t, %v", enabled, config.StartInWarehouseV2, err)
+		}
+	}
+}
+
+func TestProductionRejectsLegacyScenarioSelection(t *testing.T) {
+	g, _ := visitorUnitGateway(t)
+	g.config.Mode = "production"
+	for _, path := range []string{
+		"/demo/scenario/blocked-reassignment", "/demo/scenario/routine-charging",
+		"/demo/scenario/healthy-operations", "/demo/scenario/blocked-no-candidate",
+		"/graphql", "/demo/step", "/demo/speed/1",
+	} {
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}"))
+		r.Header.Set("Origin", g.origin)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-FleetOps-Demo", "1")
+		w := httptest.NewRecorder()
+		g.operation(w, r)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("legacy route %s remains public: %d", path, w.Code)
 		}
 	}
 }

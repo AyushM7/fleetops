@@ -372,6 +372,12 @@ func (g *visitorGateway) operation(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", 405)
 		return
 	}
+	if g.config.Mode == "production" && (r.URL.Path == "/graphql" || r.URL.Path == "/demo/step" ||
+		strings.HasPrefix(r.URL.Path, "/demo/speed/") ||
+		strings.HasPrefix(r.URL.Path, "/demo/scenario/") && r.URL.Path != "/demo/scenario/"+warehouseScenario) {
+		http.NotFound(w, r)
+		return
+	}
 	if len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Origin") != g.origin || len(r.Header.Values("X-FleetOps-Demo")) != 1 || r.Header.Get("X-FleetOps-Demo") != "1" || r.Header.Get("Content-Type") != "application/json" || len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("X-FleetOps-Generation")) > 1 || len(r.Header.Values("X-FleetOps-Tick")) > 1 {
 		http.Error(w, "visitor request denied", 403)
 		return

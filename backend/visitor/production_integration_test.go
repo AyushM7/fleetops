@@ -42,7 +42,7 @@ func TestPUB02HTTPSProductionAndShutdownIntegration(t *testing.T) {
 	server := httptest.NewUnstartedServer(nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	app, err := New(ctx, Config{Mode: "production", Origin: "https://" + server.Listener.Addr().String(), AssetsDir: integrationAssets(t), EvidenceDir: evidence, Database: db.DefaultConfig(target)})
+	app, err := New(ctx, Config{Mode: "production", Origin: "https://" + server.Listener.Addr().String(), AssetsDir: integrationAssets(t), EvidenceDir: evidence, Database: db.DefaultConfig(target), StartInWarehouseV2: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,15 +78,15 @@ func TestPUB02HTTPSProductionAndShutdownIntegration(t *testing.T) {
 	raw, _ = io.ReadAll(response.Body)
 	response.Body.Close()
 	var status demoStatus
-	if response.StatusCode != 200 || json.Unmarshal(raw, &status) != nil || status.Evidence == nil || status.Evidence.ProposalSource != demoSourceGoScripted || status.State != "awaiting_decision" {
+	if response.StatusCode != 200 || json.Unmarshal(raw, &status) != nil || status.Evidence == nil || status.ScenarioID != warehouseScenario || status.Warehouse == nil || status.State != "paused" {
 		t.Fatal("HTTPS production path missing", response.StatusCode, string(raw))
 	}
 	for _, check := range []struct {
 		body string
 		want int
 	}{
-		{strings.Repeat(" ", 65537), 413},
-		{`{"query":"mutation{injectLowBattery(robotId:\"R1\")}"}`, 422},
+		{strings.Repeat(" ", 65537), 404},
+		{`{"query":"mutation{injectLowBattery(robotId:\"R1\")}"}`, 404},
 	} {
 		operation, _ := http.NewRequest("POST", server.URL+"/graphql", strings.NewReader(check.body))
 		operation.Header = r.Header.Clone()
@@ -153,7 +153,7 @@ func TestPUB02HTTPSProductionAndShutdownIntegration(t *testing.T) {
 	}
 	var archive visitorArchive
 	raw, err = os.ReadFile(files[0])
-	if err != nil || json.Unmarshal(raw, &archive) != nil || len(archive.Proposals) != 1 || len(archive.Audit) != 1 {
+	if err != nil || json.Unmarshal(raw, &archive) != nil || len(archive.Proposals) != 0 || len(archive.Audit) != 0 {
 		t.Fatal("shutdown lost durable pending workflow evidence", err)
 	}
 }

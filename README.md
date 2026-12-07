@@ -32,8 +32,6 @@ These are small tests in a virtual warehouse. [AI and simulator test results](do
 
 ## Getting started
 
-For a guided local demo, use PowerShell 7, Node.js 24.21.0, Go 1.27.1, and Docker with a Linux engine that can run PostgreSQL 18.6. The guide walks you through reviewing a suggested handoff in your browser. [Start the guided demo](docs/phase4-demo.md#start) · [Shut it down](docs/phase4-demo.md#verify-and-shut-down)
-
 To run the larger warehouse on its own, use Go 1.27.1 and start from the repository root.
 
 ```powershell

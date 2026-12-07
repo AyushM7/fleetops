@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { postVisitor } from "../demo";
+import { postVisitor } from "./visitor";
 import type { Snapshot } from "./telemetry";
 
 type RecoveryState = "pending" | "approved" | "rejected" | "expired";

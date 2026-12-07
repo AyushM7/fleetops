@@ -258,7 +258,7 @@ describe("Warehouse V2", () => {
     const loading = render(null, null);
     expect(loading.match(/<dd>—<\/dd>/g)).toHaveLength(3);
     expect(loading).toContain("Waiting for confirmed warehouse telemetry");
-    const shell = renderToStaticMarkup(<V2Shell onLegacy={vi.fn()} />);
+    const shell = renderToStaticMarkup(<V2Shell />);
     expect(shell).toContain("Waiting for Go");
     expect(shell).toContain('aria-describedby="v2-control-note"');
     expect(shell.match(/<button type="button" aria-disabled="true">/g)).toHaveLength(3);
