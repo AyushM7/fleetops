@@ -1,9 +1,9 @@
 import { renderToString } from "react-dom/server";
+import App from "../App";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { pollDemoStatus } from "../restart";
 import { openWarehouse, subscribeWarehouse } from "./session";
 import type { Snapshot, WarehouseFrame } from "./telemetry";
-import { isWarehouseStatus, parseWarehouseFrame, parseWarehouseStatus } from "./telemetry";
+import { parseWarehouseFrame, parseWarehouseStatus } from "./telemetry";
 import V2Shell from "./V2Shell";
 
 const generation = "a".repeat(64);
@@ -69,6 +69,12 @@ afterEach(() => {
 });
 
 describe("Warehouse V2 wire contracts", () => {
+  it("opens the public app in the V2 warehouse", () => {
+    const html = renderToString(<App />);
+    expect(html).toContain('aria-label="FleetOps pages"');
+    expect(html).not.toContain("Open demo scenarios");
+    expect(html).not.toContain("Viewer credentials");
+  });
   it("reads the generation-bound layout from status and accepts omitted counters and activity", () => {
     const parsed = parseWarehouseStatus(status());
     if (!parsed.ready) throw new Error("Fixture should be ready");
@@ -203,17 +209,7 @@ describe("Warehouse V2 wire contracts", () => {
     expect(request).toHaveBeenCalledTimes(3);
   });
 
-  it("routes confirmed V2 status before the existing V1 parser runs", async () => {
-    const request = mockSession();
-    request.mockResolvedValueOnce(json(status()));
-    const emit = vi.fn();
-    const onV2 = vi.fn(isWarehouseStatus);
-    subscriptions.push(pollDemoStatus(emit, vi.fn(), 250, onV2));
-    await vi.advanceTimersByTimeAsync(500);
-    expect(onV2).toHaveBeenCalledOnce();
-    expect(emit).not.toHaveBeenCalled();
-    expect(request).toHaveBeenCalledOnce();
-  });
+
 });
 
 describe("Warehouse V2 stream lifecycle", () => {
@@ -221,7 +217,7 @@ describe("Warehouse V2 stream lifecycle", () => {
     const request = mockSession();
     request.mockResolvedValueOnce(json(status())).mockResolvedValueOnce(json(status(generation, 4)));
     const emit = vi.fn();
-    subscriptions.push(subscribeWarehouse(emit, vi.fn()).close);
+    subscriptions.push(subscribeWarehouse(emit).close);
     await vi.advanceTimersByTimeAsync(0);
     expect(request).toHaveBeenCalledWith("/demo/status", expect.objectContaining({ method: "POST", credentials: "same-origin", body: "{}" }));
     const [first] = FakeSource.opened;
@@ -251,7 +247,7 @@ describe("Warehouse V2 stream lifecycle", () => {
     const request = mockSession();
     request.mockResolvedValueOnce(json(status())).mockResolvedValueOnce(json(status(generation, 1)));
     const emit = vi.fn();
-    subscriptions.push(subscribeWarehouse(emit, vi.fn()).close);
+    subscriptions.push(subscribeWarehouse(emit).close);
     await vi.advanceTimersByTimeAsync(0);
 
     const first = FakeSource.opened[0];
@@ -282,7 +278,7 @@ describe("Warehouse V2 stream lifecycle", () => {
     const request = mockSession();
     request.mockResolvedValueOnce(json(status()));
     const emit = vi.fn();
-    subscriptions.push(subscribeWarehouse(emit, vi.fn()).close);
+    subscriptions.push(subscribeWarehouse(emit).close);
     await vi.advanceTimersByTimeAsync(0);
     const [source] = FakeSource.opened;
     source.send("snapshot", wire());
@@ -303,7 +299,7 @@ describe("Warehouse V2 stream lifecycle", () => {
     request.mockResolvedValueOnce(json(status())).mockResolvedValueOnce(json(status(replacement)))
       .mockResolvedValueOnce(new Response("", { status: 401 }));
     const emit = vi.fn();
-    subscriptions.push(subscribeWarehouse(emit, vi.fn()).close);
+    subscriptions.push(subscribeWarehouse(emit).close);
     await vi.advanceTimersByTimeAsync(0);
     const old = wire(1, 12);
     const oldWithMaintenance = { ...old, snapshot: {
@@ -328,22 +324,25 @@ describe("Warehouse V2 stream lifecycle", () => {
     expect(request).toHaveBeenCalledTimes(3);
   });
 
-  it("returns to V1 after a status read confirms a legacy scenario", async () => {
+  it("moves a legacy visitor session into V2 before opening the event stream", async () => {
     const request = mockSession();
-    request.mockResolvedValueOnce(json({ generation, scenarioId: "routine-charging", ready: true }));
-    const onLegacy = vi.fn();
-    subscriptions.push(subscribeWarehouse(vi.fn(), onLegacy).close);
-    await vi.advanceTimersByTimeAsync(10000);
-    expect(onLegacy).toHaveBeenCalledOnce();
-    expect(request).toHaveBeenCalledOnce();
-    expect(FakeSource.opened).toHaveLength(0);
+    request.mockResolvedValueOnce(json({ generation, scenarioId: "routine-charging", ready: true }))
+      .mockResolvedValueOnce(json({ generation: replacement, scenarioId: "warehouse-v2", ready: true }))
+      .mockResolvedValueOnce(json(status(replacement)));
+    subscriptions.push(subscribeWarehouse(vi.fn()).close);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(request.mock.calls.map(([path]) => path)).toEqual([
+      "/demo/status", "/demo/scenario/warehouse-v2", "/demo/status",
+    ]);
+    expect(FakeSource.opened).toHaveLength(1);
+    expect(FakeSource.opened[0].url).toBe("/demo/events");
   });
 
   it("closes the active stream on cleanup and ignores late deliveries", async () => {
     const request = mockSession();
     request.mockResolvedValueOnce(json(status()));
     const emit = vi.fn();
-    const stop = subscribeWarehouse(emit, vi.fn()).close;
+    const stop = subscribeWarehouse(emit).close;
     await vi.advanceTimersByTimeAsync(0);
     stop();
     FakeSource.opened[0].send("snapshot", wire());
@@ -355,8 +354,8 @@ describe("Warehouse V2 stream lifecycle", () => {
   });
 
   it("renders the V2 pages without the legacy proposal UI or synthetic telemetry", () => {
-    const html = renderToString(<V2Shell onLegacy={vi.fn()} />);
-    for (const label of ['aria-label="FleetOps"', 'aria-label="FleetOps pages"', 'aria-label="Open demo scenarios"', "Fleet", "Jobs", "Operations AI", "Connecting", 'aria-current="page"']) expect(html).toContain(label);
+    const html = renderToString(<V2Shell />);
+    for (const label of ['aria-label="FleetOps"', 'aria-label="FleetOps pages"', "Fleet", "Jobs", "Operations AI", "Connecting", 'aria-current="page"']) expect(html).toContain(label);
     expect(html).not.toMatch(/\bV[123]\b/);
     expect(html).not.toContain("Approval inbox");
     expect(html).not.toContain("Simulation tick");
@@ -372,7 +371,7 @@ describe("Warehouse V2 simulation controls", () => {
   async function connected(state: RunState = "paused") {
     const request = mockSession().mockResolvedValueOnce(json(runStatus(state)));
     const emit = vi.fn();
-    const session = subscribeWarehouse(emit, vi.fn());
+    const session = subscribeWarehouse(emit);
     subscriptions.push(session.close);
     await vi.advanceTimersByTimeAsync(0);
     FakeSource.opened[0].send("snapshot", sample(state, 1));

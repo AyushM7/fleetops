@@ -56,6 +56,9 @@ func (c Config) validate() error {
 	if c.Mode == "production" && (u.Scheme != "https" || strings.Contains(strings.ToLower(u.Hostname()), "placeholder") || strings.HasSuffix(u.Hostname(), ".invalid")) {
 		return invalid
 	}
+	if c.Mode == "production" && !c.StartInWarehouseV2 {
+		return errors.New("production visitors must start in warehouse V2")
+	}
 	if c.Mode == "local" && (u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback() || len(c.TrustedProxies) != 0) {
 		return invalid
 	}

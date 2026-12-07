@@ -78,7 +78,7 @@ class HTTPSDeploymentTests(unittest.TestCase):
         self.assertEqual(self.a.request("/demo/status", {}, headers={"Forwarded": "for=attacker", "X-Real-IP": "bad", "X-Forwarded-Proto": "http", "X-Forwarded-For": "bad, chain", "X-Forwarded-Host": "attacker.invalid"})[0], 200)
         self.assertEqual(self.a.request("/demo/status", {}, headers={"Origin": "https://attacker.invalid"})[0], 403)
 
-    def test_isolation_four_presets_and_human_gate(self) -> None:
+    def test_v2_isolation_and_legacy_routes_closed(self) -> None:
         baseline = self.b.status()
         first = self.a.status()
         self.assertNotEqual(first["generation"], baseline["generation"])
@@ -88,34 +88,13 @@ class HTTPSDeploymentTests(unittest.TestCase):
             self.assertEqual(len(status["warehouse"]["robots"]), 11)
             self.assertEqual(len(status["warehouse"]["stations"]), 4)
             self.assertEqual(status["operationsMode"], "deterministic")
-        self.assertEqual(self.a.request("/demo/scenario/blocked-reassignment", {}, first["generation"])[0], 200)
-        first = self.a.status()
-        foreign = {"query": "mutation($id:ID!){approveProposal(id:$id){execution error}}", "variables": {"id": first["evidence"]["proposalId"]}}
-        _, raw, _ = self.b.request("/graphql", foreign, baseline["generation"])
-        self.assertNotIn(b'"execution":"succeeded"', raw)
-        self.assertEqual(self.a.status()["state"], "awaiting_decision")
-        for scenario, tick, actionable in (("routine-charging", 1000, True), ("healthy-operations", 0, False), ("blocked-no-candidate", 42, False), ("blocked-reassignment", 42, True)):
-            with self.subTest(preset=scenario):
-                previous = self.a.status()
-                self.assertEqual(self.a.request("/demo/scenario/" + scenario, {}, previous["generation"])[0], 200)
-                state = self.a.status()
-                self.assertEqual(state["scenarioId"], scenario)
-                self.assertEqual(state["snapshot"]["tick"], tick)
-                self.assertEqual(state["evidence"]["proposalSource"], "go-scripted" if actionable else "none")
-                if actionable:
-                    self.assertEqual(self.a.request("/demo/step", {}, state["generation"], str(tick))[0], 409)
-                    decision = {"query": "mutation($id:ID!){approveProposal(id:$id){state execution executionAttempted error}}", "variables": {"id": state["evidence"]["proposalId"]}}
-                    code, raw, _ = self.a.request("/graphql", decision, state["generation"])
-                    self.assertEqual(code, 200)
-                    self.assertEqual(json.loads(raw)["data"]["approveProposal"]["execution"], "succeeded")
-                self.assertEqual(self.a.request("/demo/step", {}, state["generation"], str(tick))[0], 200)
-                after = self.a.status()
-                self.assertEqual(after["snapshot"]["tick"], tick + 1)
-                if scenario == "routine-charging":
-                    self.assertEqual(after["snapshot"]["robots"][0]["battery"], 52)
-                if scenario == "blocked-reassignment":
-                    self.assertEqual(after["snapshot"]["jobs"][0]["assignedRobot"], "R3")
-                self.assertEqual(self.b.status(), baseline)
+        for path in ("/graphql", "/demo/step", "/demo/speed/1",
+                     "/demo/scenario/blocked-reassignment", "/demo/scenario/routine-charging",
+                     "/demo/scenario/healthy-operations", "/demo/scenario/blocked-no-candidate"):
+            with self.subTest(path=path):
+                self.assertEqual(self.a.request(path, {}, first["generation"])[0], 404)
+        self.assertEqual(self.a.status(), first)
+        self.assertEqual(self.b.status(), baseline)
 
     @unittest.skipUnless(ARGS.capacity, "capacity run not requested")
     def test_z_capacity(self) -> None:

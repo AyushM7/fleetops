@@ -1,5 +1,4 @@
-import { postVisitor } from "../demo";
-import { isScenarioID } from "../scenarios";
+import { postVisitor } from "./visitor";
 import {
   parseVisitorIdentity, parseWarehouseFrame, parseWarehouseStatus, warehouseEvents, warehouseScenario,
   type WarehouseFrame, type WarehouseStatus,
@@ -44,7 +43,7 @@ export async function openWarehouse(generation: string): Promise<void> {
   throw new Error("The warehouse switch was not confirmed. Refresh session status before trying again.");
 }
 
-export function subscribeWarehouse(emit: (feed: WarehouseFeed) => void, onLegacy: () => void) {
+export function subscribeWarehouse(emit: (feed: WarehouseFeed) => void) {
   const lifetime = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stream: EventSource | undefined;
@@ -159,9 +158,10 @@ export function subscribeWarehouse(emit: (feed: WarehouseFeed) => void, onLegacy
       const raw = await request("/demo/status", "", signal);
       if (lifetime.signal.aborted) return;
       const identity = parseVisitorIdentity(raw);
-      if (isScenarioID(identity.scenarioId)) {
+      if (identity.ready && identity.scenarioId !== warehouseScenario) {
         closeStream();
-        onLegacy();
+        await openWarehouse(identity.generation);
+        if (!lifetime.signal.aborted) void connect();
         return;
       }
       const next = parseWarehouseStatus(raw);

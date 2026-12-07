@@ -1,6 +1,4 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type JSX } from "react";
-import { DemoError, selectScenario } from "../restart";
-import type { ScenarioID } from "../scenarios";
 import { allowsWarehouseAction, subscribeWarehouse, type WarehouseAction, type WarehouseFeed } from "./session";
 import { EntityDirectory } from "./EntityDirectory";
 import { OperationsAI } from "./OperationsAI";
@@ -24,10 +22,7 @@ type Workspace = {
   feed: WarehouseFeed;
 };
 
-type SessionActions = {
-  returning: boolean; returnError: string | null;
-  onReturn: () => void; onControl: (action: WarehouseAction) => void;
-};
+type SessionActions = { onControl: (action: WarehouseAction) => void; };
 const WorkspaceContext = createContext<Workspace | null>(null);
 
 export function useV2Workspace(): Workspace {
@@ -49,15 +44,15 @@ const pendingLabel: Record<WarehouseAction, string> = {
   play: "Starting…", pause: "Pausing…", stop: "Stopping…", restart: "Restarting…",
 };
 
-function Toolbar({ page, feed, returning, onControl }: {
-  page: Page; feed: WarehouseFeed; returning: boolean; onControl: (action: WarehouseAction) => void;
+function Toolbar({ page, feed, onControl }: {
+  page: Page; feed: WarehouseFeed; onControl: (action: WarehouseAction) => void;
 }) {
   const live = feed.phase === "live";
   const state = feed.frame?.state;
   const running = state === "running";
   const primary = running ? "pause" : "play";
   const blocked = (action: WarehouseAction) =>
-    !live || returning || !!feed.pending || state === undefined || !allowsWarehouseAction(state, action);
+    !live || !!feed.pending || state === undefined || !allowsWarehouseAction(state, action);
   const warning = feed.controlWarning;
   const acknowledgment = warning && warning !== "run_changed"
     ? warning[0].toUpperCase() + warning.slice(1) + " acknowledgment was not received."
@@ -95,7 +90,7 @@ function Toolbar({ page, feed, returning, onControl }: {
   </header>;
 }
 
-function SessionView({ returning, returnError, onReturn, onControl }: SessionActions): JSX.Element {
+function SessionView({ onControl }: SessionActions): JSX.Element {
   const { page, navigate, feed, selection, selectEntity } = useV2Workspace();
   const main = useRef<HTMLElement>(null);
   const previousPage = useRef(page);
@@ -121,14 +116,9 @@ function SessionView({ returning, returnError, onReturn, onControl }: SessionAct
         {pages.map(item => <button type="button" key={item} aria-current={item === page ? "page" : undefined}
           onClick={() => navigate(item)}><Icon name={pageIcons[item]} size={19} /><span>{item}</span></button>)}
       </nav>
-      <button className="v2-legacy-link" type="button" disabled={returning || !!feed.pending || feed.phase !== "live"}
-        aria-label="Open demo scenarios" onClick={onReturn}>
-        <Icon name="arrow-right" size={15} />{returning ? "Opening…" : "Scenarios"}
-      </button>
     </aside>
-    <Toolbar page={page} feed={feed} returning={returning} onControl={onControl} />
+    <Toolbar page={page} feed={feed} onControl={onControl} />
     <main ref={main} id="main-content" className="v2-workspace" tabIndex={-1}>
-      {returnError && <p className="v2-return-error" role="alert">{returnError}</p>}
       <Warehouse frame={feed.frame} selection={selection} selectEntity={selectEntity} viewFleet={() => navigate("Fleet")} hidden={page !== "Warehouse"} live={feed.phase === "live"} />
       {(page === "Fleet" || page === "Jobs") && <EntityDirectory key={page} page={page} feed={feed}
         selection={selection} selectEntity={selectEntity} viewWarehouse={() => navigate("Warehouse")} inspectRelated={inspectRelated} />}
@@ -153,45 +143,22 @@ function WorkspaceView({ feed, ...actions }: { feed: WarehouseFeed } & SessionAc
   </WorkspaceContext.Provider>;
 }
 
-export default function V2Shell({ previous = "blocked-reassignment", onLegacy }: {
-  previous?: ScenarioID; onLegacy: () => void;
-}): JSX.Element {
+export default function V2Shell(): JSX.Element {
   const [feed, setFeed] = useState(initialFeed);
-  const [returning, setReturning] = useState(false);
-  const [returnError, setReturnError] = useState<string | null>(null);
-  const returnInFlight = useRef(false);
-
   const session = useRef<ReturnType<typeof subscribeWarehouse> | null>(null);
+
   useEffect(() => {
-    const current = subscribeWarehouse(setFeed, onLegacy);
+    const current = subscribeWarehouse(setFeed);
     session.current = current;
     return () => {
       session.current = null;
       current.close();
     };
-  }, [onLegacy]);
+  }, []);
 
   function runControl(action: WarehouseAction): void {
-    if (!returnInFlight.current && feed.frame) void session.current?.control(action, feed.frame.generation);
+    if (feed.frame) void session.current?.control(action, feed.frame.generation);
   }
 
-  async function returnToLegacy(): Promise<void> {
-    if (returnInFlight.current || !feed.status || !session.current?.canControl(feed.status.generation)) return;
-    returnInFlight.current = true;
-    setReturning(true);
-    setReturnError(null);
-    try {
-      await selectScenario(previous, feed.status.generation);
-      onLegacy();
-    } catch (error) {
-      setReturnError(error instanceof DemoError && error.authentication ? error.message
-        : "The scenario switch was not confirmed. Check the session status before trying again.");
-    } finally {
-      returnInFlight.current = false;
-      setReturning(false);
-    }
-  }
-
-  return <WorkspaceView feed={feed} returning={returning} returnError={returnError} onControl={runControl}
-    onReturn={() => { void returnToLegacy(); }} />;
+  return <WorkspaceView feed={feed} onControl={runControl} />;
 }
